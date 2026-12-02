@@ -32,7 +32,7 @@ internal fun AudioR2695UnifiedPanel(
     onRefresh: () -> Unit,
     onMicLineReadAttempt: (String) -> Unit
 ) {
-    val cyan = Color(0xFF51DBE7)
+    val cyan = Color(0xFF49D5E1)
     val secondary = Color(0xFF9DB8BA)
     val bg = Color(0xFF071B20)
     val page = remember(pane, linked, audioPageHex) { if (linked && pane == "AUDIO") AudioR26PageSnapshot.decode(audioPageHex) else null }
@@ -111,7 +111,7 @@ internal fun AudioR2695UnifiedPanel(
     }
     val opened = sheet
     if (opened != null) {
-        ModalBottomSheet(onDismissRequest = { sheet = null },
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheet = null },
             containerColor = bg, contentColor = Color.White) {
             Column(Modifier.fillMaxWidth().fillMaxHeight(0.7f)
                 .verticalScroll(rememberScrollState()).padding(18.dp),

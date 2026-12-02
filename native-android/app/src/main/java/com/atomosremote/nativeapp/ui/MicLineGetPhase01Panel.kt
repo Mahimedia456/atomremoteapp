@@ -92,7 +92,7 @@ internal fun MicLineGetPhase01Panel(
     }
 
     if (sheetKey == "LEFT_GAIN") {
-        ModalBottomSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
             MicLineSliderSheet(
                 title = "Left gain (dB)", value = leftGain,
                 onValueChange = { leftGain = it },
@@ -103,7 +103,7 @@ internal fun MicLineGetPhase01Panel(
         }
     }
     if (sheetKey == "RIGHT_GAIN") {
-        ModalBottomSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
             MicLineSliderSheet(
                 title = "Right gain (dB)", value = rightGain,
                 onValueChange = { rightGain = it },
@@ -114,7 +114,7 @@ internal fun MicLineGetPhase01Panel(
         }
     }
     if (sheetKey == "DELAY") {
-        ModalBottomSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
             Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text("Audio delay (frames)", color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -136,7 +136,7 @@ internal fun MicLineGetPhase01Panel(
         }
     }
     if (sheetKey == "INPUT_LEVEL") {
-        ModalBottomSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetKey = null }, containerColor = bg) {
             Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text("Audio-in level", color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

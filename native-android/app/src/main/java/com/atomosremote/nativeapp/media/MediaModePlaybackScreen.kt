@@ -28,7 +28,7 @@ import androidx.compose.ui.unit.sp
 import com.atomosremote.nativeapp.viewmodel.RemoteTransportUiController
 
 // Media uses the existing Remote tab palette. No emoji/yellow control artwork.
-private val PlayerMint = Color(0xFF19E7D3)
+private val PlayerMint = Color(0xFF49D5E1)
 private val PlayerBackground = Color(0xFF02090C)
 private val PlayerSurface = Color(0xFF06110F)
 private val PlayerPanel = Color(0xFF0C171B)
@@ -597,10 +597,7 @@ fun MediaModePlaybackScreen(
                         }
                     }
                 }
-                if (ui.recoveryRequired) {
-                    Text(ui.error ?: "Connection recovery required", color = PlayerMuted, fontSize = 11.sp)
-                    OutlinedButton(onClick = onRecover) { Text("RECOVER CONNECTION") }
-                }
+                // Recovery is displayed in the common Media module header (B48.174).
                 if (!commandStatus.isNullOrBlank() &&
                     listOf("failed", "blocked", "rejected", "timed out", "unavailable").any {
                         commandStatus.contains(it, ignoreCase = true)

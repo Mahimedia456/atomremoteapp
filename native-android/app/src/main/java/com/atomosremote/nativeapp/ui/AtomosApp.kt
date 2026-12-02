@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -107,9 +108,15 @@ import com.atomosremote.nativeapp.audio.AudioR26Part2Plan
 
 // OUTPUT01-COLOR-RESOLVE-V2: UI-local color aliases preserve the established palette.
 // No changes to global theme or recorder control transport.
-private val AtomosCyan = androidx.compose.ui.graphics.Color(0xFF19E7D3)
+private val AtomosCyan = androidx.compose.ui.graphics.Color(0xFF49D5E1)
 private val AtomosRed = androidx.compose.ui.graphics.Color(0xFFFF3B3B)
 private val AtomosSurface2 = androidx.compose.ui.graphics.Color(0xFF182125)
+// B48.144: align the Input/Output chrome with the already-working CODEC tab.
+private val B48144Accent = Color(0xFF49D5E1)
+private val B48144Card = Color(0xFF071216)
+private val B48144Edge = Color(0xFF254048)
+private val B48144Secondary = Color(0xFF91A2A6)
+private val B48144Selected = Color(0xFF0A2B30)
 
 // V16.1: BLE addresses cannot be derived from NDI DNS-SD advertisements.
 // Use only a UNIQUE, strong recorder-name match for automatic selection.
@@ -248,7 +255,13 @@ fun AtomosApp(vm: AtomosViewModel = viewModel()) {
 }
 
 @Composable
-private fun AppHeader(title: String, subtitle: String? = null, onBack: (() -> Unit)? = null, onMultiClick: (() -> Unit)? = null) {
+private fun AppHeader(title: String, subtitle: String? = null,
+    showRecorderBattery: Boolean = false, recorderBattery: Int? = null,
+    onBack: (() -> Unit)? = null) {
+    androidx.compose.runtime.LaunchedEffect(title, subtitle, showRecorderBattery, recorderBattery) {
+        android.util.Log.i("AtomRemoteB481961", "B481961_RUNTIME_HEADER batteryVisible=$showRecorderBattery percent=$recorderBattery subtitle=$subtitle")
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth().statusBarsPadding(),
         color = Color(0xFF030B0E),
@@ -299,7 +312,29 @@ private fun AppHeader(title: String, subtitle: String? = null, onBack: (() -> Un
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (subtitle != null) {
+                if (showRecorderBattery) {
+                    // B48196_BATTERY_HEADER: icon and reported percentage under device title.
+                    val percent = recorderBattery?.takeIf { it in 0..100 }
+                    val batteryColor = when {
+                        percent == null -> Color(0xFF839397)
+                        percent <= 20 -> Color(0xFFFF6767)
+                        else -> RemoteMint
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.semantics { contentDescription =
+                            if (percent == null) "Recorder battery not reported" else "Recorder battery $percent percent" }) {
+                        Box(Modifier.width(19.dp).height(10.dp)
+                            .border(1.dp, batteryColor, RoundedCornerShape(2.dp)).padding(2.dp)) {
+                            if (percent != null && percent > 0) Box(Modifier.fillMaxHeight()
+                                .fillMaxWidth(percent / 100f).background(batteryColor, RoundedCornerShape(1.dp)))
+                        }
+                        Spacer(Modifier.width(1.dp))
+                        Box(Modifier.width(2.dp).height(5.dp).background(batteryColor))
+                        Spacer(Modifier.width(5.dp))
+                        Text(percent?.let { "$it%" } ?: "--%", color = batteryColor,
+                            fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else if (subtitle != null) {
                     Text(
                         subtitle,
                         color = Color(0xFF839397),
@@ -307,11 +342,6 @@ private fun AppHeader(title: String, subtitle: String? = null, onBack: (() -> Un
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                }
-                if (onMultiClick != null) {
-                    Text("+ ADD", color = RemoteMint, fontSize = 11.sp,
-                        fontWeight = FontWeight.Black,
-                        modifier = Modifier.clickable { onMultiClick() }.padding(top = 3.dp))
                 }
             }
         }
@@ -1049,12 +1079,14 @@ private fun RemoteHomeTool.sheetTitle(): String = when (this) {
 // AGENT7 20.03.4.11 PERSISTENT CONNECTED SCREEN
 private enum class ConnectedTopTab(val label: String) {
     REMOTE("Remote"),
-    INPUT("Input"),
+    INPUT("Input/Output"),
     MONITOR("Monitor"),
     AUDIO("Audio"),
+    CODEC("Codec"),
     OUTPUT("Output"),
     MEDIA("Media"),
-    SETTINGS("Settings")
+    SETTINGS("Settings"),
+    RECORDERS("Recorders")
 }
 
 private val LocalConnectedModuleEmbedded = compositionLocalOf { false }
@@ -1067,13 +1099,15 @@ private fun ConnectedTopTabs(
     val firstRow = listOf(
         ConnectedTopTab.REMOTE,
         ConnectedTopTab.INPUT,
-        ConnectedTopTab.MONITOR,
         ConnectedTopTab.AUDIO
     )
+    // B48.140: Output is nested inside the combined Input/Output top tab.
+    // Keep the OUTPUT enum for existing navigator compatibility; hide duplicate tab.
     val secondRow = listOf(
+        ConnectedTopTab.CODEC,
         ConnectedTopTab.MEDIA,
-        ConnectedTopTab.OUTPUT,
-        ConnectedTopTab.SETTINGS
+        ConnectedTopTab.SETTINGS,
+        ConnectedTopTab.RECORDERS
     )
 
     Column(
@@ -1111,7 +1145,7 @@ private fun ConnectedTopTabs(
                         }
                     }
                 }
-                repeat(4 - rowTabs.size) { Spacer(Modifier.weight(1f)) }
+
             }
         }
     }
@@ -1508,6 +1542,38 @@ private fun RemoteScreen(vm: AtomosViewModel) {
     val mdp1 = remember(mdp1Context) { com.atomosremote.nativeapp.multi.MultiHeaderPhase1Manager(mdp1Context) }
     var mdp1SheetOpen by remember { mutableStateOf(false) }
     val mdp2Selection by mdp1.ui.collectAsState()
+    val b48196Battery by vm.gatt.b48196Battery.collectAsState()
+    val b48196PrimaryOnly = mdp2Selection.primaryAddress != null &&
+        mdp2Selection.selected == setOf(mdp2Selection.primaryAddress) &&
+        selected?.address.equals(mdp2Selection.primaryAddress, ignoreCase = true)
+    val b48196HeaderPercent = b48196Battery?.takeIf { sample ->
+        b48196PrimaryOnly && transportReady && !hardDisconnected &&
+            sample.first.equals(mdp2Selection.primaryAddress, ignoreCase = true)
+    }?.second
+    val b48196CanPoll by rememberUpdatedState(transportReady && !hardDisconnected &&
+        !commandInFlight && !transportUiLocked && !recordModeSettling && transportUi.pendingAction == null)
+    // Refresh only on the existing Remote tab, so General/Input/Codec etc. collectors remain untouched.
+    // Header retains the latest same-session sample across the other tabs.
+    LaunchedEffect(b48196PrimaryOnly, selected?.address, transportReady, connectedTab) {
+        val address = selected?.address ?: return@LaunchedEffect
+        android.util.Log.i("AtomRemoteB481961", "B481961_POLL_GATE primaryOnly=$b48196PrimaryOnly ready=$transportReady tab=$connectedTab")
+        if (!b48196PrimaryOnly || !transportReady || connectedTab != ConnectedTopTab.REMOTE) return@LaunchedEffect
+        kotlinx.coroutines.delay(1200L)
+        while (true) {
+            var admitted = false
+            for (attempt in 0 until 1000) {
+                if (b48196CanPoll && vm.gatt.b48196BatteryGetOnce(address)) {
+                    admitted = true
+                    break
+                }
+                kotlinx.coroutines.delay(if (b48196CanPoll) 5L else 100L)
+            }
+            // Never retry a queued request; normal periodic GET only.
+            android.util.Log.i("AtomRemoteB481961", "B481961_POLL_RESULT admitted=$admitted uiAllowsPoll=$b48196CanPoll")
+            kotlinx.coroutines.delay(if (admitted) 30000L else 15000L)
+        }
+    }
+
     val mdp2ReadySelected = mdp2Selection.selected.isNotEmpty() &&
         mdp2Selection.selected.all { id ->
             if (id == mdp2Selection.primaryAddress) mdp2Selection.primaryReady
@@ -1540,6 +1606,22 @@ private fun RemoteScreen(vm: AtomosViewModel) {
             )
             kotlinx.coroutines.delay(500)
             vm.recoverRemoteSessionFromUi()
+        }
+    }
+
+    // B4847 CODEC: prefetch once per trusted session, never on tab selection.
+    // Existing BLE/PacketLink/monitor/other tab workflows are untouched.
+    LaunchedEffect(transportReady, tcsPairing.acceptWritten, selected?.address) {
+        if (!transportReady) {
+            vm.gatt.b4847ClearSession()
+        } else {
+            val codecSession = selected?.address.orEmpty()
+            if (codecSession.isNotBlank()) {
+                repeat(12) {
+                    if (vm.gatt.b4847PrefetchForSession(codecSession)) return@LaunchedEffect
+                    kotlinx.coroutines.delay(350L)
+                }
+            }
         }
     }
 
@@ -1618,10 +1700,14 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                     else "${labels.firstOrNull() ?: "ATOMOS"} + ${labels.size - 1} more"
                 }
             },
-            subtitle = if (mdp2Selection.selected.isEmpty()) "Choose recorder" else
-                "${mdp2Selection.selected.size} selected â€¢ ${mdp2Selection.selected.count { id -> if (id == mdp2Selection.primaryAddress) mdp2Selection.primaryReady else mdp2Selection.secondaries.any { it.address == id && it.ready } }} ready",
-            onBack = { showDisconnectConfirmation = true },
-            onMultiClick = { mdp1.refreshSaved(); mdp1SheetOpen = true }
+            subtitle = when {
+                mdp2Selection.selected.isEmpty() -> "Choose recorder"
+                mdp2Selection.selected.size > 1 -> "Battery: not reported"
+                else -> null
+            },
+            showRecorderBattery = mdp2Selection.selected.size == 1,
+            recorderBattery = b48196HeaderPercent,
+            onBack = { showDisconnectConfirmation = true }
         )
 
         ConnectedTopTabs(
@@ -1631,6 +1717,7 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                     Log.d("AtomRemoteUI", "TCS20.03.5.3 TAB ${connectedTab.name} -> ${target.name}; persistentSession=true hardwareAction=none")
                     connectedTab = target
                     activePanel = null
+                    if (target == ConnectedTopTab.RECORDERS) mdp1.refreshSaved()
                 }
             }
         )
@@ -1638,6 +1725,13 @@ private fun RemoteScreen(vm: AtomosViewModel) {
         }
 
         if (connectedTab == ConnectedTopTab.REMOTE) {
+        if (!ndiFullscreen) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                B48174ModuleHeading("Remote", transportReady && !commandInFlight && !transportUiLocked) { vm.refreshRecorderState() }
+                B48174RecorderStatus(vm)
+            }
+        }
         LaunchedEffect(monitorDisplayMode, transportReady) {
             if (transportReady && monitorDisplayMode == 5) {
                 kotlinx.coroutines.delay(350L)
@@ -1792,7 +1886,7 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                     ?: commandStatus
             }
 
-            visibleRemoteMessage?.takeIf { it.isNotBlank() }?.let { message ->
+            visibleRemoteMessage?.takeIf { it.isNotBlank() && !transportUi.recoveryRequired }?.let { message ->
                 item {
                     RemoteTransportStatusBanner(
                         message = message,
@@ -1842,8 +1936,14 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                     },
                     onTool = { tool ->
                         ndi15SettingsOpen = false
-                        activeTool = tool
-                        activePanel = tool.panel
+                        if (tool == RemoteHomeTool.CODEC) {
+                            activeTool = null
+                            activePanel = null
+                            connectedTab = ConnectedTopTab.CODEC
+                        } else {
+                            activeTool = tool
+                            activePanel = tool.panel
+                        }
                     }
                 )
             }
@@ -2041,7 +2141,7 @@ private fun RemoteScreen(vm: AtomosViewModel) {
             // The BLE-recorded sender binding is applied automatically on reconnect;
             // the picker is for choosing/repairing an ambiguous mapping once.
             if (ndi15SettingsOpen) {
-                ModalBottomSheet(
+                com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(
                     onDismissRequest = { ndi15SettingsOpen = false },
                     containerColor = Color(0xFF071311),
                     contentColor = Color.White,
@@ -2342,7 +2442,7 @@ private fun RemoteScreen(vm: AtomosViewModel) {
             }
 
             if (activeTool != null && activePanel != null) {
-                ModalBottomSheet(
+                com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(
                     onDismissRequest = {
                         activeTool = null
                         activePanel = null
@@ -2369,7 +2469,8 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                             .fillMaxWidth()
                             .heightIn(max = 690.dp)
                             .verticalScroll(rememberScrollState())
-                            .padding(start = 16.dp, end = 16.dp, bottom = 22.dp)
+                            .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -2382,8 +2483,8 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                             Text(
                                 tool.sheetTitle(),
                                 color = Color.White,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
                                 modifier = Modifier.weight(1f)
                             )
                             TextButton(onClick = {
@@ -2550,7 +2651,7 @@ private fun RemoteScreen(vm: AtomosViewModel) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 CompositionLocalProvider(LocalConnectedModuleEmbedded provides true) {
                     when (connectedTab) {
-                        ConnectedTopTab.INPUT -> InputModuleScreen(vm)
+                        ConnectedTopTab.INPUT -> B48140CombinedInputOutputScreen(vm)
                         ConnectedTopTab.MONITOR -> {
                             Column(
                                 Modifier
@@ -2559,12 +2660,10 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                                     .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                ModuleSessionStrip(
-                                    linked = transportReady,
-                                    statePages = stateSnapshot.receivedPages,
-                                    expectedStatePages = stateSnapshot.expectedPages,
-                                    stateComplete = stateSnapshot.cycleComplete
-                                )
+                                B48174ModuleHeading("Monitor", transportReady && !commandInFlight && !transportUiLocked) {
+                                    vm.ensureMonitorSessionSnapshot("monitor-tab-manual")
+                                }
+                                B48174RecorderStatus(vm)
                                 RemoteMonitorAssistCard(
                                     enabled = transportReady, zoom = monitorZoom, zoomLevel = monitorZoomLevel,
                                     focusAssist = monitorFocusAssist, zebra = monitorZebra, falseColor = monitorFalseColor, blueOnly = monitorBlueOnly,
@@ -2638,9 +2737,24 @@ private fun RemoteScreen(vm: AtomosViewModel) {
                             }
                         }
                         ConnectedTopTab.AUDIO -> AudioModuleScreen(vm)
-                        ConnectedTopTab.OUTPUT -> OutputModuleScreen(vm)
+                        ConnectedTopTab.OUTPUT -> B48140CombinedInputOutputScreen(vm)
                         ConnectedTopTab.MEDIA -> MediaModuleScreen(vm)
+                        ConnectedTopTab.CODEC -> CodecTopTabScreen(vm)
                         ConnectedTopTab.SETTINGS -> SettingsModuleScreen(vm)
+                        ConnectedTopTab.RECORDERS -> {
+                            Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MultiHeaderPhase1Content(
+                                    manager = mdp1,
+                                    embedded = true,
+                                    modifier = Modifier.weight(1f),
+                                    header = {
+                                        B48174ModuleHeading("Recorders", true) { mdp1.refreshSaved() }
+                                        B48174RecorderStatus(vm)
+                                    }
+                                )
+                            }
+                        }
                         ConnectedTopTab.REMOTE -> Unit
                     }
                 }
@@ -6084,21 +6198,18 @@ private fun ModuleShell(
     val linked = pairing.acceptWritten && remote.available && !hardDisconnected
 
     val pageBody: @Composable ColumnScope.() -> Unit = {
-        ModulePageHero(title = title, recorder = subtitle, current = current, linked = linked)
-        ModuleSessionStrip(
-            linked = linked,
-            statePages = stateSnapshot.receivedPages,
-            expectedStatePages = stateSnapshot.expectedPages,
-            stateComplete = stateSnapshot.cycleComplete
-        )
+        val compact = current in setOf(AtomosViewModel.Screen.INPUT, AtomosViewModel.Screen.OUTPUT,
+            AtomosViewModel.Screen.AUDIO, AtomosViewModel.Screen.SETTINGS)
+        if (!compact) {
+            ModulePageHero(title = title, recorder = subtitle, current = current, linked = linked)
+            ModuleSessionStrip(linked = linked, statePages = stateSnapshot.receivedPages,
+                expectedStatePages = stateSnapshot.expectedPages, stateComplete = stateSnapshot.cycleComplete)
+        }
         content()
-        Text(
+        if (!compact) Text(
             "Only recorder-backed state and existing controls are shown. Unsupported values remain unavailable.",
-            color = Color(0xFF586C71),
-            fontSize = 8.5.sp,
-            lineHeight = 12.sp,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-        )
+            color = Color(0xFF586C71), fontSize = 8.5.sp, lineHeight = 12.sp,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp))
     }
 
     if (LocalConnectedModuleEmbedded.current) {
@@ -6284,7 +6395,7 @@ private fun ModuleValueRow(label: String, value: String, accent: Boolean = false
             color = when {
                 accent -> AtomosCyan
                 pending -> Color(0xFF6F8085)
-                else -> Color(0xFFDCE5E6)
+                else -> AtomosCyan
             },
             fontSize = 9.5.sp,
             fontWeight = if (accent) FontWeight.ExtraBold else FontWeight.SemiBold,
@@ -6349,6 +6460,41 @@ private fun semanticDeviceName(raw:String?, fallback:String):String {
     return printable?.trim()?.takeIf { it.isNotBlank() } ?: fallback
 }
 
+// B48.140: UI composition only. Reuse the existing Input GET/SET and Output GET collectors.
+// No BLE, GATT, protocol, or codec changes. Old screen enum destinations stay available.
+@Composable
+private fun B48140CombinedInputOutputScreen(vm: AtomosViewModel) {
+    var showingInput by remember { mutableStateOf(true) }
+    Column(Modifier.fillMaxSize().background(Color(0xFF07090A))) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(true to "Input", false to "Output").forEach { (isInput, title) ->
+                val active = showingInput == isInput
+                Surface(
+                    modifier = Modifier.weight(1f).height(38.dp)
+                        .clickable { showingInput = isInput },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (active) Color(0xFF0A2B30) else Color(0xFF081115),
+                    border = androidx.compose.foundation.BorderStroke(
+                        if (active) 1.5.dp else 1.dp,
+                        if (active) B48144Accent else Color(0xFF1F343A)
+                    )
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(title.uppercase(), color = if (active) Color.White else B48144Secondary,
+                            fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+        }
+        Box(Modifier.fillMaxSize().weight(1f)) {
+            if (showingInput) InputModuleScreen(vm) else OutputModuleScreen(vm)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InputModuleScreen(vm: AtomosViewModel) {
@@ -6367,6 +6513,9 @@ private fun InputModuleScreen(vm: AtomosViewModel) {
     val inputFormatInfo by vm.inputFormatInfo.collectAsState()
     val inputCodecId by vm.inputCodecId.collectAsState()
     val inputOutputRawHex by vm.inputOutputRawHex.collectAsState()
+    val b48149Pages by vm.remoteStateSnapshot.collectAsState()
+    val b48149InputPage = b48149Pages.pages[0x0642]?.takeIf { it.local && it.responseType == 0x8642 }
+    var b48149PageStatus by remember(selected?.address) { mutableStateOf("") }
 
     val signalView = remember(inputFormatInfo, inputCodecId, inputOutputRawHex) {
         InputSignalPresenter.build(
@@ -6382,24 +6531,70 @@ private fun InputModuleScreen(vm: AtomosViewModel) {
 
     val ready = pairing.acceptWritten && remote.available
 
-    // 20.12.5: Input performs one recorder refresh on tab entry; previous confirmed values remain visible.
-    LaunchedEffect(ready, selected?.address) {
-        if (ready) {
-            // Fallback only if the connect-time prefetch was delayed. This call
-            // is session-idempotent and does nothing when the snapshot is ready.
-            vm.ensureInputSessionSnapshot("input-tab-fallback")
+    // B48.181: one stable refresh job per tab entry. Adopt running prefetch,
+    // then recover an incomplete first scan once. All operations remain read-only.
+    var b48173Refresh by remember(selected?.address) { mutableIntStateOf(0) }
+    var b48173Refreshing by remember(selected?.address) { mutableStateOf(false) }
+    val b48181TapPending = remember(selected?.address) { mutableStateOf(false) }
+    LaunchedEffect(ready, selected?.address, b48173Refresh) {
+        if (!ready) return@LaunchedEffect
+        val address = selected?.address
+        fun valid() = vm.selected.value?.address == address && vm.tcsRemoteState.value.available &&
+            !vm.inputSetterState.value.busy && !b48181TapPending.value
+        suspend fun idle(): Boolean = kotlinx.coroutines.withTimeoutOrNull(9000L) {
+            while (valid()) {
+                if (vm.gatt.b48176InputTransportIdle()) return@withTimeoutOrNull true
+                kotlinx.coroutines.delay(60L)
+            }
+            false
+        } == true
+        fun missing(): Set<String> {
+            val s = vm.inputExtendedSnapshot.value
+            val required = listOf("source", "hdrState", "hdrAuto", "hdrCamera", "hdrGamma", "hdrGamut",
+                "hdmiStandard", "triggerSource", "triggerEnabled", "rawStatus")
+            return required.filterNot { s.responseTypes.containsKey(it) }.toSet()
         }
+        fun complete(): Boolean = missing().isEmpty()
+        b48173Refreshing = true
+        try {
+            val startGeneration = vm.inputExtendedSnapshot.value.generation
+            val adopted = vm.inputExtendedSnapshot.value.running
+            if (!idle()) return@LaunchedEffect
+            // Signal gets an early idle turn and a typed RX counter, not a stale page comparison.
+            val before = vm.gatt.b48181InputPageRx.value
+            val sent = kotlinx.coroutines.withTimeoutOrNull(1800L) {
+                while (valid()) {
+                    if (vm.gatt.b48149ReadMappingPage("input")) return@withTimeoutOrNull true
+                    kotlinx.coroutines.delay(60L)
+                }
+                false
+            } == true
+            if (sent) kotlinx.coroutines.withTimeoutOrNull(1800L) {
+                while (valid() && vm.gatt.b48181InputPageRx.value == before) kotlinx.coroutines.delay(60L)
+            }
+            if (!idle()) return@LaunchedEffect
+            val adoptedExtended = vm.inputExtendedSnapshot.value.generation > startGeneration ||
+                (adopted && vm.inputExtendedSnapshot.value.generation > 0)
+            if (!adoptedExtended || b48173Refresh > 0) {
+                val queued = vm.gatt.refreshExtendedInputState()
+                Log.i("B48183Input", "DETAILS queued=$queued adopted=$adoptedExtended complete=${complete()}")
+                if (queued) idle()
+            } else Log.i("B48183Input", "ADOPT_SCAN generation=${vm.inputExtendedSnapshot.value.generation} missing=${missing()}")
+            // Preserve all typed values from this scan. Recover only missing keys;
+            // if a SET was attempted or source is unknown, leave manual refresh available.
+            if (valid() && !complete() && idle()) {
+                val snapshot = vm.inputExtendedSnapshot.value
+                val queued = vm.gatt.b48183RecoverMissingInput(snapshot.generation, missing())
+                Log.i("B48183Input", "INCOMPLETE_RECOVERY queued=$queued missing=${missing()}")
+                if (queued) idle()
+            }
+            if (valid() && vm.gatt.b48181InputPageRx.value == before && idle())
+                vm.gatt.b48149ReadMappingPage("input")
+            Log.i("B48181Input", "ENTRY_DONE complete=${complete()} signalFresh=${vm.gatt.b48181InputPageRx.value > before}")
+        } finally { b48173Refreshing = false }
     }
 
-    // INPUT18: temporary UI-only transition loader; never fabricates GATT data.
-    var input18EntryLoader by remember(selected?.address) { mutableStateOf(true) }
-    LaunchedEffect(ready, selected?.address) {
-        input18EntryLoader = true
-        if (ready) {
-            delay(2400L)
-            input18EntryLoader = false
-        }
-    }
+    // B48.143: Render real cached GET values immediately. Never hide rows 2.4s.
 
     val inputPreparing =
         ready &&
@@ -6413,7 +6608,13 @@ private fun InputModuleScreen(vm: AtomosViewModel) {
     val values = collector.inputValues
     // 20.03.5.2: semantic presentation lives in UI/backend only.
     // GattClient is the exact frozen 20.03.4.13 hardware-proven core.
-    val source = semanticInputSource(values["source"])
+    val b48164SourceId = if (ready && extendedInput.responseTypes["source"] == 0x8064)
+        extendedInput.rawPayloads["source"]?.uppercase()?.let { raw ->
+            if (Regex("080[0-7]").matches(raw)) raw.substring(2).toIntOrNull(16) else null
+        } else null
+    val source = b48164SourceId?.let { InputSourceCatalog.labelFor(it.toString()) }
+        ?: semanticInputSource(values["source"])
+    val b48167Sdi = b48164SourceId != null && b48164SourceId in 1..6
     val hdrState = semanticHdrState(values["hdrState"])
     val deviceName = semanticDeviceName(values["deviceName"], recorderName)
 
@@ -6455,19 +6656,30 @@ private fun InputModuleScreen(vm: AtomosViewModel) {
     val extendedView = remember(extendedInput) {
         InputExtendedPresenter.build(extendedInput)
     }
-    val hdrAutoValue =
-        if (extendedView.hdrAuto != "Not reported by recorder") {
-            extendedView.hdrAuto
-        } else {
-            hdrView.hdrAuto
-        }
+    // B48.156: keep rows visible; use same-generation typed readback for editing.
+    val manualHdrRaw = extendedInput.rawPayloads["hdrState"]?.uppercase()
+    val autoHdrRaw = extendedInput.rawPayloads["hdrAuto"]?.uppercase()
+    val manualHdrCandidate = if (ready && extendedInput.responseTypes["hdrState"] == 0x806D) {
+        when (manualHdrRaw) { "08001000", "08001001" -> false; "08011000", "08011001" -> true; else -> null }
+    } else null
+    val autoHdrCandidate = if (ready && extendedInput.responseTypes["hdrAuto"] == 0x8071) {
+        when (autoHdrRaw) { "08001000", "08001001" -> false; "08011000", "08011001" -> true; else -> null }
+    } else null
+    val manualHdrEditable = manualHdrCandidate == true && autoHdrCandidate == false &&
+        manualHdrRaw == "08011001" && autoHdrRaw == "08001001" && !extendedInput.running
+    val manualHdrLockText = when {
+        autoHdrCandidate == true -> "Locked: HDR Auto is On"
+        manualHdrCandidate == false -> "Locked: Log/HDR is Off"
+        !manualHdrEditable -> "Locked: manual HDR readback or changeability pending"
+        else -> "Manual HDR controls available"
+    }
     val finalHdmiStandard = InputFinalPresenter.current(extendedView.hdmiStandard)
     val finalHdmiOptions = InputFinalPresenter.capability(
         extendedView.hdmiStandardOptions,
         extendedView.rawPayloads["hdmiStandardList"]
     )
     val finalTriggerSource = InputFinalPresenter.current(extendedView.triggerSource)
-    val finalTriggerEnabled = InputFinalPresenter.current(extendedView.triggerEnabled)
+
     val finalCamera = InputFinalPresenter.current(extendedView.camera)
     val finalGamma = InputFinalPresenter.current(extendedView.gamma)
     val finalGamut = InputFinalPresenter.current(extendedView.gamut)
@@ -6483,173 +6695,674 @@ private fun InputModuleScreen(vm: AtomosViewModel) {
         extendedView.gamutOptions,
         extendedView.rawPayloads["hdrGamutList"]
     )
-    val finalSdiLink = InputFinalPresenter.capability(
-        extendedView.sdiLink,
-        extendedView.rawPayloads["sdiLink"]
-    )
-    val finalActiveSdi = InputFinalPresenter.capability(
-        extendedView.activeSdiSource,
-        extendedView.rawPayloads["activeSdiSource"]
-    )
-    val finalInputRange = InputFinalPresenter.capability(
-        extendedView.inputRange,
-        extendedView.rawPayloads["inputRange"]
-    )
-    val finalRawInput = InputFinalPresenter.current(extendedView.rawInput)
+    val finalSdiLink = InputFinalPresenter.receivedReadback(extendedView.sdiLink, extendedView.rawPayloads["sdiLink"])
+    val finalActiveSdi = InputFinalPresenter.receivedReadback(extendedView.activeSdiSource, extendedView.rawPayloads["activeSdiSource"])
+    val finalInputRange = InputFinalPresenter.receivedReadback(extendedView.inputRange, extendedView.rawPayloads["inputRange"])
+    val legalizeRaw = extendedInput.rawPayloads["rawStatus"]?.uppercase()
+    // B48.160: physical OFF/ON/OFF proved field 2 (1/2), not field 1.
+    // B48.162: show typed range independently of availability; write gate is separate.
+    val legalizeState = b48160LegalizeState(legalizeRaw,
+        ready && extendedInput.responseTypes["rawStatus"] == 0x8076,
+        b48164SourceId != null)
+    val legalizeEditable = !extendedInput.running && legalizeState != null && manualHdrCandidate == false &&
+        legalizeRaw in setOf("08011001", "08011002")
+    val legalizeText = legalizeState?.let { if (it) "On" else "Off" } ?: when {
+        ready && extendedInput.running -> "Reading..."
+        ready && extendedInput.responseTypes["rawStatus"] == 0x8076 -> "Not available (recorder)"
+        else -> "GET pending"
+    }
+    // Keep the typed HDR Auto value independent of legacy presenter text or stale cache.
+    val b48163AutoText = autoHdrCandidate?.let { if (it) "On" else "Off" } ?: when {
+        ready && extendedInput.running -> "Reading..."
+        ready && extendedInput.responseTypes["hdrAuto"] == 0x8071 -> "Not available (recorder)"
+        else -> "GET pending"
+    }
+    fun typedId(k: String, response: Int): Int? = extendedInput.rawPayloads[k]
+        ?.takeIf { ready && extendedInput.responseTypes[k] == response && it.matches(Regex("08[0-7][0-9A-Fa-f]")) }
+        ?.substring(2)?.toIntOrNull(16)?.takeIf { it > 0 }
+    val b48158Camera = typedId("hdrCamera", 0x806E)
+    val b48158Gamma = typedId("hdrGamma", 0x806F)
+    val b48158Gamut = typedId("hdrGamut", 0x8070)
+    val b48158Prefs = LocalContext.current.getSharedPreferences("b48158_physical_hdr_profiles", android.content.Context.MODE_PRIVATE)
+    val b48158Device = selected?.address
+    // Key by recorder, actual input source, camera and (for gamut) gamma.
+    // Operator-verified physical menu profiles, never a fabricated recorder capability list.
+    val b48158Scope = if (ready && b48158Device != null && source.isNotBlank() && source != "Not reported by recorder" && source != "Not available" && b48158Camera != null)
+        "$b48158Device|$source|$b48158Camera" else null
+    val b48158GammaProfile = b48158Scope?.let { "$it|gamma" }
+    val b48158GamutProfile = if (b48158Gamma != null) b48158Scope?.let { "$it|gamut|$b48158Gamma" } else null
+    var b48158Revision by remember { mutableStateOf(0) }
+    var b48158Editing by remember { mutableStateOf(false) }
+    var b48158Checked by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var b48158ProfileContext by remember { mutableStateOf<String?>(null) }
+    fun savedProfile(profile: String?): Set<Int> = if (profile == null) emptySet() else
+        b48158Prefs.getString(profile, "")?.split(",")?.mapNotNull { it.toIntOrNull() }?.toSet().orEmpty()
     val finalCameraMetadata = InputFinalPresenter.current(extendedView.cameraMetadata)
+    val metadataText = when {
+        extendedInput.responseTypes.containsKey("cameraMetadata") -> finalCameraMetadata.text
+        extendedInput.expected == 17 && extendedInput.running -> "Diagnostics reading"
+        extendedInput.expected == 17 -> "No typed GET response"
+        else -> "Not read in fast scan"
+    }
 
     // INPUT UI REDESIGN ONLY: all device state and setters are supplied by the unchanged VM.
     // Do not optimistically overwrite recorder readback when an option is selected.
     var inputSheet by remember { mutableStateOf<String?>(null) }
+    var b48150Status by remember { mutableStateOf("") }
+    val b48179TapScope = rememberCoroutineScope()
+    var b48179TapPending by b48181TapPending
+    val b48150Keys = mapOf("source" to "source", "hdmi" to "hdmiStandard", "camera" to "hdrCamera", "gamma" to "hdrGamma", "gamut" to "hdrGamut", "hdrAuto" to "hdrAuto", "hdr" to "hdrState", "legalize" to "rawStatus")
+    val b48150Expected = mapOf("source" to 0x8064, "hdmi" to 0x8068, "camera" to 0x806E, "gamma" to 0x806F, "gamut" to 0x8070, "hdrAuto" to 0x8071, "hdr" to 0x806D, "legalize" to 0x8076)
+    var mappingDiagnosticStatus by remember { mutableStateOf("") }
     // INPUT05C.1: Background GET collectors do not disable Input option sheets.
     // A real pending SET still blocks conflicting writes until confirmed/failed.
-    val canEdit = ready && !inputSetter.busy
+    val canEdit = ready && !inputSetter.busy && !b48179TapPending && !collector.running && !extendedInput.running
+    val pendingReadbacks = mapOf("range" to finalInputRange, "sdi" to finalActiveSdi, "sdiLink" to finalSdiLink)
+    val signalText = if (ready) b48159SignalFormat(b48149InputPage?.rawHex) ?: "Not reported by recorder" else "Not reported by recorder"
     val unknown = "Not reported by recorder"
     fun clean(v: String): String = if (v.isBlank() || v == unknown || v == "Not reported") "Not available" else v
-    val rows = listOf(
+    // B48.142: Match the Shogun's physical Input menu without inventing readbacks.
+    // The strings marked GET mapping pending have NO verified typed getter yet.
+    // On-recorder operator observations are NOT installed as hardcoded app values.
+    val liveRows = listOfNotNull(
         Triple("Input Source", clean(source), "source"),
-        Triple("Source Name", clean(signalView.format), "signal"),
-        Triple("Input Range", clean(finalInputRange.text), "range"),
-        Triple("HDR", clean(hdrView.hdr), "hdr"),
-        Triple("Record Trigger", clean(finalTriggerEnabled.text), "trigger"),
-        Triple("Device Name", clean(deviceName), "device"),
-        Triple("HDMI Standard", clean(finalHdmiStandard.text), "hdmi"),
-        Triple("Image / Camera", clean(finalCamera.text), "camera"),
+        Triple("Signal", clean(signalText), "signal"),
+        if (!b48167Sdi) Triple("HDMI Standard", clean(finalHdmiStandard.text), "hdmi") else null,
+        Triple("Log/HDR Camera Output", manualHdrCandidate?.let { if (it) "On" else "Off" } ?: "Not available", "hdr"),
+        Triple("Camera", clean(finalCamera.text), "camera"),
         Triple("Gamma", clean(finalGamma.text), "gamma"),
         Triple("Gamut", clean(finalGamut.text), "gamut"),
-        Triple("SDI Input", clean(finalActiveSdi.text), "sdi"),
-        Triple("RAW Input", clean(finalRawInput.text), "raw"),
-        Triple("Camera Metadata", clean(finalCameraMetadata.text), "metadata")
+        Triple("HDR Auto", b48163AutoText, "hdrAuto"),
+        Triple("Legalize", legalizeText, "legalize")
     )
+    var lastInputRows by remember(selected?.address, ready) { mutableStateOf(if (ready) liveRows.associate { it.third to it.second } else emptyMap<String, String>()) }
+    val refreshingInput = ready && (b48173Refreshing || collector.running || extendedInput.running)
+    LaunchedEffect(ready, refreshingInput, liveRows) {
+        if (!ready) lastInputRows = emptyMap()
+        else if (!refreshingInput) lastInputRows = liveRows.associate { it.third to it.second }
+    }
+    val rows = liveRows.map { row ->
+        if (refreshingInput && row.second in setOf("Not available", "GET pending", "Reading..."))
+            row.copy(second = lastInputRows[row.third] ?: row.second) else row
+    }
+    val b48143Sections = mapOf("source" to "INPUT SIGNAL", "hdmi" to "HDMI / RECORD TRIGGER",
+        "sdiCompatibility" to "SDI / RECORD TRIGGER", "hdr" to "LOG / HDR CAMERA", "metadata" to "ADDITIONAL INPUT")
     ModuleShell(
         vm = vm,
         current = AtomosViewModel.Screen.INPUT,
         title = "Input",
         subtitle = recorderName
     ) {
-        // INPUT18: one Input-only status for core and details.
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("INPUT STATUS", color = Color(0xFF8B9497), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            Text(
-                if (!ready) "CONNECTING" else
-                    "${collector.inputResponses}/${collector.inputExpected}  ·  ${extendedInput.completed}/${extendedInput.expected} details" +
-                        if (collector.running || extendedInput.running || inputPreparing) "  ·  SYNCING" else "  ·  READY",
-                color = if (ready) AtomosCyan else Color(0xFF93A6AA),
-                fontSize = 11.sp, fontWeight = FontWeight.SemiBold
-            )
+        // B48.144: the first seven typed Input GETs populate rows independently.
+        // Never hold the whole screen behind optional capability/metadata probes.
+        B48174ModuleHeading("Input", ready && !inputSetter.busy && !b48179TapPending && !collector.running && !extendedInput.running && !b48173Refreshing) { b48173Refresh += 1 }
+        B48174RecorderStatus(vm)
+        if (ready && (b48173Refreshing || collector.running || extendedInput.running)) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = B48144Accent)
         }
-        if (ready && input18EntryLoader) {
-            RecorderSettingsLoader("Loading Input settings", "Syncing Source, HDR and Details")
+        if (inputSetter.busy) {
+            RecorderSettingsLoader("Verifying Input SET", inputSetter.status)
+        } else if (inputSetter.key != null) {
+            Text(inputSetter.status, color = B48144Accent, fontSize = 12.sp)
         }
-        // No additional reads on row taps. Prefetch/cached states remain unchanged.
-        if (!ready) {
-            Text("Recorder not connected", color = Color(0xFF9CAFB4), fontSize = 12.sp)
-        } else if (inputPreparing) {
-            Text("Syncing recorder values · showing available readings", color = Color(0xFF93A6AA), fontSize = 11.sp)
+        if (ready && extendedInput.running && inputSetter.confirmed) {
+            Text("SET readback matched; refreshing dependent Input fields...", color = B48144Secondary, fontSize = 11.sp)
         }
-        if (!input18EntryLoader) rows.forEachIndexed { index, entry ->
+        if (ready && !extendedInput.running && extendedInput.status.startsWith("Input refresh incomplete")) {
+            Text(extendedInput.status, color = B48144Secondary, fontSize = 12.sp)
+        }
+        if (b48150Status.startsWith("SET not admitted")) Text(b48150Status, color = B48144Secondary, fontSize = 11.sp)
+        rows.forEachIndexed { index, entry ->
+            b48143Sections[entry.third]?.let { heading ->
+                Text(heading, color = B48144Secondary, fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 16.dp, bottom = 10.dp))
+            }
             val (label, value, key) = entry
-            Row(
-                Modifier.fillMaxWidth()
-                    .padding(bottom = 7.dp)
-                    .border(
-                        width = if (index == 0) 1.5.dp else 1.dp,
-                        color = if (index == 0) AtomosCyan else Color(0xFF30474E),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    .background(Color(0xFF06161B), RoundedCornerShape(12.dp))
-                    .clickable { inputSheet = key }
-                    .padding(horizontal = 16.dp, vertical = 18.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Same card, spacing, border and value hierarchy as CODEC's CSettingRow.
+            // Read-only rows open a descriptive sheet; unverified controls never send SET.
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    .clickable { inputSheet = key; b48158Editing = false; b48158ProfileContext = null },
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = B48144Card),
+                border = androidx.compose.foundation.BorderStroke(1.dp, B48144Edge)
             ) {
-                Text("◇", color = AtomosCyan, fontSize = 21.sp)
-                Spacer(Modifier.width(15.dp))
-                Text(label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f))
-                Text(value, color = if (index == 0) AtomosCyan else Color(0xFFCBD8DC),
-                    fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 150.dp))
-                Spacer(Modifier.width(10.dp))
-                Text("›", color = Color.White, fontSize = 24.sp)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 17.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                    Text("◇", color = B48144Accent, fontSize = 18.sp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(label, color = Color.White, fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold)
+                        Text(when {
+                            key in setOf("camera", "gamma", "gamut") && !manualHdrEditable -> manualHdrLockText
+                            pendingReadbacks[key]?.capabilityOnly == true -> "GET received; current selection pending"
+                            key == "signal" -> "Last typed Input page; read-only format"
+                            key == "legalize" -> if (legalizeEditable) "Recorder range SET available" else if (legalizeState != null) "Locked by recorder availability / Log/HDR" else "Awaiting typed range GET"
+                            value == "GET mapping pending" -> "Protocol mapping not verified"
+                            value == "Not available" -> "Awaiting recorder GET"
+                            key in setOf("source", "hdmi", "hdr", "camera", "gamma", "gamut", "range", "sdi") -> "Recorder setting"
+                            else -> "Recorder readback / information"
+                        }, color = B48144Secondary, fontSize = 11.sp, maxLines = 2)
+                    }
+                    Text(value, color = if (value == "GET mapping pending" || value == "Not available")
+                        B48144Secondary else B48144Accent, fontSize = 12.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 142.dp))
+                    Text("›", color = Color.White, fontSize = 22.sp)
+                }
+            }
+            // B48.166: one trigger mode row plus actual source; no independent HDMI Detect claim.
+            if (key == "hdmi" || (key == "signal" && b48167Sdi)) {
+                B4870InputTriggerControls(vm, ready, b48167Sdi)
             }
         }
-        // Manual user refresh is explicit: no duplicated auto-polling from this UI.
-        TextButton(
-            onClick = { vm.refreshInputSessionSnapshotFromUi() },
-            enabled = canEdit,
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("Refresh input readings", color = AtomosCyan, fontSize = 12.sp) }
+
+
     }
 
     if (inputSheet != null) {
         val key = inputSheet!!
-        val row = rows.firstOrNull { it.third == key }
-        val options: List<InputEditCatalog.Option> = when (key) {
+        val row = liveRows.firstOrNull { it.third == key }
+        val allOptions: List<InputEditCatalog.Option> = when (key) {
             "source" -> InputEditCatalog.sourceOptions
-            "range" -> InputEditCatalog.inputRangeOptions
+            "cameraOutput", "legalize" -> listOf(InputEditCatalog.Option(0, "Off"), InputEditCatalog.Option(1, "On"))
+            "sdiCompatibility" -> listOf(InputEditCatalog.Option(0, "Off"), InputEditCatalog.Option(1, "On"))
+            "sdiMode" -> emptyList()
             "hdr" -> listOf(InputEditCatalog.Option(0, "Off"), InputEditCatalog.Option(1, "On"))
-            "trigger" -> listOf(InputEditCatalog.Option(0, "Off"), InputEditCatalog.Option(1, "On"))
+
             "hdmi" -> InputEditCatalog.hdmiStandardOptions
             "camera" -> InputEditCatalog.hdrCameraOptions
             "gamma" -> InputEditCatalog.hdrGammaOptions
             "gamut" -> InputEditCatalog.hdrGamutOptions
-            "sdi" -> InputEditCatalog.sdiSourceOptions
+            "hdrAuto" -> listOf(InputEditCatalog.Option(0, "Off"), InputEditCatalog.Option(1, "On"))
             else -> emptyList()
         }
-        val permitted = when (key) {
-            "hdmi" -> canEdit && source.contains("HDMI", ignoreCase = true)
-            "hdr" -> canEdit && hdrView.control == "Available"
-            else -> canEdit
+        val dependent = key in setOf("gamma", "gamut")
+        val profile = when (key) { "gamma" -> b48158GammaProfile; "gamut" -> b48158GamutProfile; else -> null }
+        val factoryIds = if (source.contains("HDMI", ignoreCase = true)) when (key) {
+            "gamma" -> b48159GammaProfile(b48158Camera)
+            "gamut" -> b48159GamutProfile(b48158Camera, b48158Gamma)
+            else -> null
+        } else null
+        val selectedWire = if (key == "gamma") b48158Gamma else if (key == "gamut") b48158Gamut else null
+        // The legacy keys store packed option lists, not SDI link/source settings.
+        // Correlate list to current scalar and known enum catalog before enabling options.
+        val listKey = if (key == "gamma") "sdiLink" else if (key == "gamut") "activeSdiSource" else null
+        val listType = if (key == "gamma") 0x807F else 0x8080
+        val liveIds = if (b48167Sdi && listKey != null && !extendedInput.running &&
+            extendedInput.responseTypes[listKey] == listType)
+            b48167PackedChoices(extendedInput.rawPayloads[listKey], selectedWire, allOptions.map { it.value + 1 }.toSet()) else null
+        val savedIds = remember(profile, b48158Revision) { savedProfile(profile) }
+        val profileIds = liveIds ?: factoryIds ?: savedIds.takeIf { it.isNotEmpty() }
+            ?: allOptions.map { it.value + 1 }.toSet()
+        val options = if (!dependent) allOptions else allOptions.filter { it.value + 1 in profileIds || it.value + 1 == selectedWire }
+        val pilotKey = b48150Keys[key]
+        val baselineRaw = pilotKey?.let { extendedInput.rawPayloads[it] }
+        val currentId = when (key) {
+            "source" -> b48164SourceId
+            "legalize" -> legalizeState?.let { if (it) 2 else 1 }
+            "hdrAuto" -> autoHdrCandidate?.let { if (it) 1 else 0 }
+            else -> baselineRaw?.takeIf { it.length >= 4 && it.startsWith("08", ignoreCase = true) }
+                ?.substring(2, 4)?.toIntOrNull(16)?.takeIf { it < 128 }
         }
-        ModalBottomSheet(
-            onDismissRequest = { inputSheet = null },
-            containerColor = Color(0xFF06161B),
+        val permitted = pilotKey != null && currentId != null && canEdit &&
+            extendedInput.responseTypes[pilotKey] == b48150Expected[key] &&
+            (key != "hdmi" || source.contains("HDMI", ignoreCase = true)) &&
+            (key !in setOf("camera", "gamma", "gamut") || manualHdrEditable) &&
+            (key != "hdr" || autoHdrRaw == "08001001") &&
+            (key != "legalize" || legalizeEditable)
+        LaunchedEffect(key, permitted, manualHdrRaw, autoHdrRaw, extendedInput.generation) {
+            if (key == "hdr") Log.i("B48176LogHdr", "SHEET permitted=$permitted raw=$manualHdrRaw auto=$autoHdrRaw generation=${extendedInput.generation} refresh=$b48173Refreshing")
+        }
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(
+            onDismissRequest = { inputSheet = null; b48158Editing = false },
+            containerColor = B48144Card,
             contentColor = Color.White
         ) {
-            Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 28.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(row?.first ?: "Input", color = Color.White,
                     fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
-                Text("Current: ${row?.second ?: "Not available"}", color = AtomosCyan, fontSize = 12.sp)
+                val isUnmappedReadback = pendingReadbacks[key]?.capabilityOnly == true
+                val prefix = if (isUnmappedReadback || key == "signal") "Readback" else "Current"
+                Text("$prefix: ${row?.second ?: "Not available"}", color = B48144Accent, fontSize = 12.sp)
+                if (key in setOf("camera", "gamma", "gamut") && !manualHdrEditable) {
+                    Text(manualHdrLockText, color = B48144Secondary, fontSize = 12.sp)
+                }
+                if (key == "legalize" && !legalizeEditable) Text("Unavailable in the current recorder mode.", color = B48144Secondary, fontSize = 12.sp)
+                if (key == "hdr" && autoHdrRaw != "08001001") Text(
+                    if (autoHdrCandidate == true) "Locked: HDR Auto is On" else "Refresh: recorder HDR Auto Off permission not confirmed",
+                    color = B48144Secondary, fontSize = 12.sp)
+                if (key == "signal" && signalText == unknown) Text("Refresh Input to read the signal format.", color = B48144Secondary, fontSize = 11.sp)
+                if (dependent) {
+                    Text(if (key == "gamma") "Camera: ${finalCamera.text}" else "Camera: ${finalCamera.text} / Gamma: ${finalGamma.text}", color = B48144Accent, fontSize = 12.sp)
+                    Text(if (liveIds != null) "Recorder option list: ${liveIds.size} choices." else if (factoryIds != null) "Built-in HDMI physical menu: ${profileIds.size} choices." else if (profileIds.isEmpty()) "No verified physical menu list yet. Current GET remains visible. Record the exact menu options first." else if (savedIds.isNotEmpty()) "Saved physical menu: ${profileIds.size} choices." else "Known catalog options. Recorder validates support.", color = B48144Secondary, fontSize = 11.sp)
+                    if (factoryIds == null && liveIds == null) TextButton(enabled = permitted && profile != null, onClick = {
+                        b48158Checked = profileIds + listOfNotNull(selectedWire)
+                        b48158ProfileContext = profile
+                        b48158Editing = true
+                    }) { Text("Record physical $key menu choices", color = B48144Accent) }
+                    if (factoryIds == null && liveIds == null && b48158Editing && profile != null && b48158ProfileContext == profile && permitted) {
+                        Text("Tick ONLY the choices currently present on the physical recorder. No SET is sent when saving.", color = B48144Secondary, fontSize = 12.sp)
+                        allOptions.forEach { item ->
+                            val id = item.value + 1
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = id in b48158Checked, onCheckedChange = { checked ->
+                                    b48158Checked = if (checked) b48158Checked + id else b48158Checked - id
+                                })
+                                Text("${item.label} (ID $id)", color = Color.White, fontSize = 13.sp)
+                            }
+                        }
+                        Button(enabled = b48158Checked.isNotEmpty() && selectedWire != null && selectedWire in b48158Checked, onClick = {
+                            b48158Prefs.edit().putString(profile, b48158Checked.sorted().joinToString(",")).apply()
+                            Log.i("B48158InputProfile", "PHYSICAL_PROFILE key=$key camera=$b48158Camera gamma=$b48158Gamma ids=${b48158Checked.sorted().joinToString(",")} generation=${extendedInput.generation}")
+                            b48158Revision += 1
+                            b48158Editing = false
+                        }) { Text("Save confirmed menu choices") }
+                        TextButton(onClick = { b48158Editing = false }) { Text("Cancel") }
+                    }
+                    if (factoryIds == null && liveIds == null && profileIds.isNotEmpty()) TextButton(enabled = permitted && profile != null, onClick = {
+                        if (profile != null) b48158Prefs.edit().remove(profile).apply()
+                        b48158Revision += 1; b48158Editing = false
+                    }) { Text("Clear saved menu profile") }
+                }
                 Spacer(Modifier.height(14.dp))
                 if (options.isEmpty()) {
                     Text("Recorder information (read-only)", color = Color(0xFFB0C2C6), fontSize = 13.sp)
                 } else {
                     options.forEach { option ->
                         val active = when (key) {
-                            "hdr" -> readOnlyBooleanMatch(hdrView.hdr) == option.label
-                            "trigger" -> readOnlyBooleanMatch(finalTriggerEnabled.text) == option.label
-                            else -> readOnlyMatch(row?.second.orEmpty(), listOf(option.label)) != null
+                            "hdr" -> manualHdrCandidate?.let { it == (option.value == 1) } == true
+                            "legalize" -> legalizeState?.let { it == (option.value == 1) } == true
+                            "hdmi", "camera", "gamma", "gamut" -> currentId == option.value + 1
+                            "source", "hdrAuto" -> currentId == option.value
+                            else -> !isUnmappedReadback && row?.second.equals(option.label, ignoreCase = true)
                         }
                         Row(
-                            Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                                .border(1.dp, if (active) AtomosCyan else Color(0xFF30474E), RoundedCornerShape(10.dp))
-                                .clickable(enabled = permitted && !active) {
-                                    when (key) {
-                                        "source", "sdi" -> vm.setInputSource(option.value, option.label)
-                                        "range" -> vm.setInputRange(option.value, option.label)
-                                        "hdr" -> vm.setInputHdrEnabled(option.value == 1)
-                                        "trigger" -> vm.setInputTriggerEnabled(option.value == 1)
-                                        "hdmi" -> vm.setInputHdmiStandard(option.value, option.label)
-                                        "camera" -> vm.setInputHdrCamera(option.value, option.label)
-                                        "gamma" -> vm.setInputHdrGamma(option.value, option.label)
-                                        "gamut" -> vm.setInputHdrGamut(option.value, option.label)
+                            Modifier.fillMaxWidth()
+                                .border(1.dp, if (active) B48144Accent else B48144Edge, RoundedCornerShape(11.dp))
+                                .background(if (active) B48144Selected else B48144Card, RoundedCornerShape(11.dp))
+                                .clickable(enabled = permitted && !active && !b48158Editing && (!dependent || option.value + 1 in profileIds)) {
+                                    // Direct user tap, one guarded SET. Do not update displayed value optimistically.
+                                    if (pilotKey != null) {
+                                        val wire = if (key in setOf("source", "hdrAuto", "hdr")) option.value else option.value + 1
+                                        if (!b48179TapPending) {
+                                            b48179TapPending = true
+                                            val address = selected?.address
+                                            val originalSource = extendedInput.rawPayloads["source"]
+                                            val originalCamera = extendedInput.rawPayloads["hdrCamera"]
+                                            val originalGamma = extendedInput.rawPayloads["hdrGamma"]
+                                            inputSheet = null
+                                            b48179TapScope.launch {
+                                                try {
+                                                    // Read-only freshness recovery before a single explicit SET.
+                                                    fun valid() = vm.selected.value?.address == address &&
+                                                        vm.tcsRemoteState.value.available && !vm.inputSetterState.value.busy
+                                                    suspend fun idle(): Boolean = kotlinx.coroutines.withTimeoutOrNull(9000L) {
+                                                        while (valid()) {
+                                                            if (vm.gatt.b48176InputTransportIdle()) return@withTimeoutOrNull true
+                                                            kotlinx.coroutines.delay(60L)
+                                                        }
+                                                        false
+                                                    } == true
+                                                    var admitted = idle()
+                                                    if (admitted && vm.gatt.b48181InputNeedsFresh(pilotKey)) {
+                                                        admitted = vm.gatt.refreshExtendedInputState() && idle()
+                                                    }
+                                                    val fresh = vm.inputExtendedSnapshot.value
+                                                    val sameContext = (key == "source" || fresh.rawPayloads["source"] == originalSource) &&
+                                                        (key !in setOf("gamma", "gamut") || fresh.rawPayloads["hdrCamera"] == originalCamera) &&
+                                                        (key != "gamut" || fresh.rawPayloads["hdrGamma"] == originalGamma)
+                                                    val queued = admitted && valid() && sameContext &&
+                                                        vm.gatt.b48150TryInputSet(pilotKey, option.value)
+                                                    Log.i("B48181Input", "TAP key=$pilotKey admitted=$admitted context=$sameContext queued=$queued generation=${fresh.generation}")
+                                                    b48150Status = if (queued) "SET queued; waiting for fresh GET" else if (key == "hdr")
+                                                        "SET not admitted. ${vm.gatt.b48176LogHdrGateReason(option.value)}" else
+                                                        "SET not admitted. Refresh Input and try again."
+                                                    Log.i("B48150InputSet", "UI_PILOT key=$pilotKey target=$wire queued=$queued directTap=true")
+                                                } finally { b48179TapPending = false }
+                                            }
+                                        }
                                     }
-                                    inputSheet = null
                                 }
-                                .padding(horizontal = 17.dp, vertical = 17.dp),
+                                .padding(15.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(if (active) "◉" else "○", color = if (active) AtomosCyan else Color.LightGray, fontSize = 22.sp)
-                            Spacer(Modifier.width(15.dp))
-                            Text(option.label, color = if (permitted) Color.White else Color.Gray,
-                                fontSize = 15.sp, modifier = Modifier.weight(1f))
+                            Text(if (active) "◉" else "○", color = if (active) B48144Accent else B48144Secondary, fontSize = 19.sp)
+                            Spacer(Modifier.width(12.dp))
+                            Text(option.label, color = if (active || permitted) Color.White else B48144Secondary,
+                                fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            Text(if (active) "CURRENT" else if (permitted && !b48158Editing && (!dependent || option.value + 1 in profileIds)) "TAP TO SET" else if (collector.running || extendedInput.running) "REFRESHING" else "UNAVAILABLE", color = B48144Secondary, fontSize = 10.sp)
                         }
                     }
-                    if (!permitted) Text("Selection unavailable until recorder is ready / current operation finishes.",
+                    if (!permitted) Text(when {
+                        !ready -> "Read only: recorder not connected"
+                        inputSetter.busy -> "Read only: SET verification in progress"
+                        collector.running || extendedInput.running -> "Refreshing recorder settings"
+                        currentId == null -> "Read only: current typed GET missing"
+                        key == "legalize" -> "Read only: recorder availability or Log/HDR restriction"
+                        key == "hdr" && autoHdrRaw != "08001001" -> "Read only: fresh HDR Auto Off permission required"
+                        key in setOf("camera", "gamma", "gamut") -> manualHdrLockText
+                        else -> "Current recorder permission unavailable"
+                    },
                         color = Color(0xFF93A6AA), fontSize = 11.sp)
+                    else Text("Tap a supported option to change it. Stop recording first. Wait for fresh GET before the next change.", color = B48144Secondary, fontSize = 11.sp)
+
                 }
+                TextButton(onClick = { inputSheet = null; b48158Editing = false }, modifier = Modifier.fillMaxWidth()) { Text("Close", color = B48144Accent) }
+            }
+        }
+    }
+}
+
+
+// B48.158 pure readback helper; second RAW field is an optional varint type.
+// B48.159: physical menu choices supplied by operator for HDMI input. Not a capability GET.
+private fun b48159GammaProfile(camera: Int?): Set<Int>? = when (camera) {
+    2 -> setOf(4, 5, 6, 3)
+    3 -> setOf(7, 8, 9)
+    4 -> setOf(13, 3)
+    5 -> setOf(23)
+    6 -> setOf(10)
+    7 -> setOf(15, 16, 17)
+    8 -> setOf(2, 3)
+    9 -> setOf(3, 11, 42)
+    10 -> setOf(12)
+    13 -> setOf(3, 35)
+    15 -> setOf(36, 37)
+    16 -> setOf(38)
+    17 -> setOf(36)
+    else -> null
+}
+private fun b48159GamutProfile(camera: Int?, gamma: Int?): Set<Int>? = when (camera to gamma) {
+    (2 to 4) -> setOf(2, 1, 6, 7, 8)
+    (2 to 5) -> setOf(2, 1, 6, 7, 8)
+    (2 to 6) -> setOf(2, 1, 6, 7, 8)
+    (3 to 7) -> setOf(2, 3, 4, 1, 9)
+    (3 to 8) -> setOf(2, 3, 4, 1, 9)
+    (3 to 9) -> setOf(2, 3, 4, 1, 9)
+    (2 to 3) -> setOf(2, 1)
+    (4 to 13) -> setOf(1, 18)
+    (4 to 3) -> setOf(1, 2, 3)
+    (5 to 23) -> setOf(10, 30, 1)
+    (6 to 10) -> setOf(11, 1)
+    (7 to 15) -> setOf(17)
+    (7 to 16) -> setOf(17, 1, 12, 13, 14, 15, 16)
+    (8 to 2) -> setOf(1, 2, 3, 5)
+    (8 to 3) -> setOf(1, 2, 3)
+    (9 to 3) -> setOf(2)
+    (9 to 11) -> setOf(24, 1)
+    (9 to 42) -> setOf(2, 1)
+    (10 to 12) -> setOf(2)
+    (13 to 35) -> setOf(1)
+    (13 to 3) -> setOf(1, 2, 3)
+    (15 to 36) -> setOf(5)
+    (15 to 37) -> setOf(1)
+    (16 to 38) -> setOf(2)
+    (17 to 36) -> setOf(2, 5)
+    else -> null
+}
+// Exact typed 0x8642 field 3, nested field 1 signal format. Only observed
+// format tuples are labeled; unknown rates are not guessed from raw codes.
+internal fun b48181FormatLabel(raw: String?): String? {
+    val fields = OutputPageWireDecoder.decode(raw)
+    if (!fields.valid) return null
+    fun scalar(n: Int): Int? = fields.fields.singleOrNull { it.number == n && it.wireType == 0 }
+        ?.value?.removePrefix("uint=")?.toIntOrNull()
+    val w = scalar(1) ?: return null
+    val h = scalar(2) ?: return null
+    val rate = scalar(3) ?: return null
+    val scan = scalar(4) ?: return null
+    val prefix = when (w to h) {
+        1920 to 1080 -> if (scan == 1) "1080" else "HD"
+        1280 to 720 -> "720"
+        3840 to 2160 -> "UHD"
+        4096 to 2160 -> "4K DCI "
+        2048 to 1080 -> "2K DCI "
+        else -> return null
+    }
+    // Rate codes 23/29/59 and 60 are captured. 25 and interlaced 50
+    // are operator-confirmed physical choices. B48.183 captured raw rate 120; Mac formatter contains p120.
+    // High-rate mapping needs physical confirmation; unknown codes remain unmapped.
+    val fps = when (scan) {
+        0 -> when (rate) { 23 -> "23.98"; 25 -> "25"; 29 -> "29.97"; 50 -> "50"; 59 -> "59.94"; 60 -> "60"; 120 -> "120"; else -> null }
+        1 -> when (rate) { 25 -> "50"; 29 -> "59.94"; else -> null }
+        else -> null
+    } ?: return null
+    return prefix + (if (scan == 1) "i" else "p") + fps
+}
+
+internal fun b48181NestedFormat(raw: String?, field: Int): String? {
+    val decoded = OutputPageWireDecoder.decode(raw)
+    if (!decoded.valid) return null
+    return decoded.fields.singleOrNull { it.number == field && it.wireType == 2 }
+        ?.value?.substringAfter("hex=", "")?.takeIf { it.isNotEmpty() }
+}
+
+private fun b48159SignalFormat(raw: String?): String? =
+    b48181FormatLabel(b48181NestedFormat(b48181NestedFormat(raw, 3), 1))
+
+private fun b48167PackedChoices(raw: String?, selected: Int?, known: Set<Int>): Set<Int>? {
+    val hex = raw?.uppercase() ?: return null
+    if (!hex.startsWith("0A") || hex.length < 6 || hex.length % 2 != 0) return null
+    val bytes = hex.chunked(2).map { it.toIntOrNull(16) ?: return null }
+    if (bytes[1] != bytes.size - 2 || bytes[1] !in 1..127) return null
+    val ids = bytes.drop(2)
+    if (selected == null || selected !in ids || ids.any { it !in known || it !in 1..127 } || ids.distinct().size != ids.size) return null
+    return ids.toSet()
+}
+
+private fun b48160LegalizeState(raw: String?, typedFresh: Boolean, mappedSource: Boolean): Boolean? {
+    if (!typedFresh || !mappedSource) return null
+    return when (raw?.uppercase()) {
+        "08011001", "08001001" -> false
+        "08011002", "08001002" -> true
+        else -> null
+    }
+}
+
+// B48.70: Trigger controls OWNED by Input. No transport or GATT changes.
+// Mode 0x806A and Source 0x8069 are independent typed recorder GETs.
+// The first physical trigger SET from Source None was rejected; this pilot
+// never repeats that case. B48.153: matched fresh GET re-arms a successful trigger SET.
+private val b4870TriggerNames = linkedMapOf(
+    1 to "None", 2 to "Panasonic", 3 to "RED Epic", 4 to "Sony", 5 to "Canon",
+    6 to "ARRI", 7 to "HDMI", 8 to "Timecode", 9 to "Ikegami",
+    10 to "Panasonic Type 3", 11 to "JVC"
+)
+private fun b4870TriggerSourceId(rawPayload: String?): Int? {
+    val raw = rawPayload?.replace(" ", "")?.uppercase() ?: return null
+    if (!Regex("08[0-9A-F]{2}").matches(raw)) return null
+    return raw.substring(2).toIntOrNull(16)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun B4870InputTriggerControls(vm: AtomosViewModel, ready: Boolean, sdi: Boolean) {
+    val snapshot by vm.inputExtendedSnapshot.collectAsState()
+    val setter by vm.inputSetterState.collectAsState()
+    var expectedGeneration by remember { mutableStateOf<Int?>(null) }
+    var refreshMessage by remember { mutableStateOf("Fresh Input Trigger GET required") }
+    var chosenControl by remember { mutableStateOf<String?>(null) }
+    var pendingControl by remember { mutableStateOf<String?>(null) }
+    var pendingTarget by remember { mutableStateOf<Int?>(null) }
+    var pendingBeforeGeneration by remember { mutableStateOf(-1) }
+    var beforeSource by remember { mutableStateOf<Int?>(null) }
+    var beforeMode by remember { mutableStateOf<Int?>(null) }
+    var setResult by remember { mutableStateOf("No Trigger SET sent") }
+
+    // B48.143: Passive readback from the existing Input scan, no duplicate
+    // 17-GET trigger refresh after the first scan completes.
+    LaunchedEffect(ready, snapshot.generation, snapshot.responseTypes, pendingControl) {
+        if (!ready) {
+            expectedGeneration = null
+            return@LaunchedEffect
+        }
+        if (pendingControl == null && snapshot.generation > 0 &&
+            (snapshot.responseTypes["triggerSource"] == 0x8069 ||
+             snapshot.responseTypes["triggerEnabled"] == 0x806A)) {
+            expectedGeneration = snapshot.generation
+            refreshMessage = "Trigger values from actual Input GET"
+        }
+    }
+    LaunchedEffect(snapshot.generation, pendingControl) {
+        if (pendingControl != null && snapshot.generation > pendingBeforeGeneration) {
+            expectedGeneration = snapshot.generation
+        }
+    }
+    val sameGeneration = ready && expectedGeneration != null && snapshot.generation == expectedGeneration
+    val sourceId = if (sameGeneration && snapshot.responseTypes["triggerSource"] == 0x8069)
+        b4870TriggerSourceId(snapshot.rawPayloads["triggerSource"]) else null
+    val modeId = if (sameGeneration && snapshot.responseTypes["triggerEnabled"] == 0x806A) {
+        // B48.155: decode the exact known typed raw shape, not a display string.
+        val raw = snapshot.rawPayloads["triggerEnabled"]?.uppercase()
+        when (raw) { "08001000", "08001001" -> 0; "08011000", "08011001" -> 1; else -> null }
+    } else null
+    val bothFresh = sourceId != null && modeId != null
+    val b48166ModeTyped = modeId != null
+    val sourceLabel = sourceId?.let { b4870TriggerNames[it] ?: "Unmapped source" } ?: "GET pending"
+    val sdiTriggerChoices = if (sdi && !snapshot.running && snapshot.responseTypes["inputRange"] == 0x8072)
+        b48167PackedChoices(snapshot.rawPayloads["inputRange"], sourceId, b4870TriggerNames.keys) else null
+    val modeTitle = if (sdi) "Trigger" else "HDMI Detect / Trigger"
+    val modeLabel = when (modeId) { 0 -> "Off"; 1 -> "Auto"; else -> "GET pending" }
+    // B48.166: Off/Auto is the Trigger Enabled presentation, NOT an independent HDMI Detect GET.
+    // Source is always the typed 0x8069 recorder value, never forced to HDMI.
+    LaunchedEffect(ready, snapshot.running, snapshot.generation, sourceId, modeId) {
+        if (ready && !snapshot.running && bothFresh) {
+            Log.i("B48155InputSet", "TRIGGER_PAIR generation=${snapshot.generation} source=$sourceId enabled=$modeId rawSource=${snapshot.rawPayloads["triggerSource"]} rawEnabled=${snapshot.rawPayloads["triggerEnabled"]} detectMapped=false")
+        }
+    }
+
+    LaunchedEffect(snapshot.generation, snapshot.responseTypes, snapshot.rawPayloads,
+        snapshot.values, expectedGeneration, pendingControl, pendingTarget, snapshot.running, setter) {
+        val requestedFresh = when (pendingControl) {
+            "source" -> sourceId != null
+            "mode" -> modeId != null
+            else -> false
+        }
+        if (pendingControl != null && requestedFresh && !snapshot.running && !setter.busy && snapshot.generation > pendingBeforeGeneration) {
+            val matched = when (pendingControl) {
+                "mode" -> modeId == pendingTarget
+                "source" -> sourceId == pendingTarget
+                else -> false
+            }
+            val companionChanged = if (pendingControl == "source") beforeMode != modeId
+                else beforeSource != sourceId
+            val setterKey = if (pendingControl == "source") "triggerSource" else "triggerEnabled"
+            val verified = matched && setter.confirmed && setter.key == setterKey && setter.requestedValue == pendingTarget
+            if (verified) {
+                Log.i("B48153InputSet", "TRIGGER_UI_REARM key=$setterKey target=$pendingTarget generation=${snapshot.generation}")
+            }
+            setResult = if (verified) {
+                "Requested ${pendingControl} GET MATCH. Other field changed=$companionChanged. " +
+                    "Verify physical recorder; next explicit SET available."
+            } else {
+                "SET NOT VERIFIED: requested ${pendingControl}=$pendingTarget, " +
+                    "recorder Source=$sourceId, Trigger=$modeId. Do not retry."
+            }
+            android.util.Log.i("B4870InputTrigger", "POST_SET_VERDICT key=$pendingControl " +
+                "target=$pendingTarget match=$verified source=$sourceId mode=$modeId " +
+                "otherChanged=$companionChanged generation=${snapshot.generation}")
+            pendingControl = null
+        }
+    }
+    LaunchedEffect(pendingControl, pendingBeforeGeneration) {
+        if (pendingControl == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(40000L)
+        if (pendingControl != null) {
+            setResult = "POST-SET GET incomplete after 40s. Refresh or reconnect; no automatic SET retry."
+            pendingControl = null
+        }
+    }
+    val options = when (chosenControl) {
+        "mode" -> listOf(0 to "Off", 1 to "Auto")
+        else -> b4870TriggerNames.entries.filter { !sdi || it.key in (sdiTriggerChoices ?: listOfNotNull(sourceId).toSet()) }.map { it.key to it.value }
+    }
+    val targetCurrent = when (chosenControl) { "mode" -> modeId; "source" -> sourceId; else -> null }
+    // B48.165: no dependency on an unrelated Trigger Enabled GET for Source selection.
+    val canChoose = ready && !snapshot.running && !setter.busy && pendingControl == null &&
+        ((chosenControl == "source" && sourceId != null) ||
+         (chosenControl == "mode" && b48166ModeTyped))
+
+    Text(if (sdi) "SDI TRIGGER SOURCE" else "HDMI DETECT / TRIGGER SOURCE", color = B48144Secondary, fontSize = 10.sp,
+        fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+    for (entry in listOf(Triple(modeTitle, modeLabel, "mode"),
+        Triple("Trigger Source", sourceLabel, "source"))) {
+        Card(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).clickable {
+                chosenControl = entry.third
+            }, shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = B48144Card),
+            border = androidx.compose.foundation.BorderStroke(1.dp, B48144Edge)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 17.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                Text("◇", color = B48144Accent, fontSize = 18.sp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(entry.first, color = Color.White, fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp)
+                    Text(when (entry.third) {
+                        "mode" -> "Detected source: $sourceLabel"
+                        else -> "Recorder setting"
+                    },
+                        color = B48144Secondary, fontSize = 11.sp)
+                }
+                Text(entry.second, color = B48144Accent, fontSize = 12.sp)
+                Text("›", color = Color.White, fontSize = 22.sp)
+            }
+        }
+    }
+    if (pendingControl != null || setResult.startsWith("SET NOT VERIFIED") || setResult.startsWith("SET not admitted"))
+        Text(setResult, fontSize = 11.sp, color = B48144Secondary)
+
+    if (chosenControl != null) {
+        val key = chosenControl!!
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { chosenControl = null },
+            containerColor = B48144Card, contentColor = Color.White) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp)
+                .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (key == "mode") modeTitle else "Trigger Source",
+                    fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(if (key == "mode") "Current: $modeLabel" else "Current: $sourceLabel",
+                    color = B48144Accent, fontSize = 12.sp)
+                if (key == "mode") Text("Detected source: $sourceLabel", color = B48144Secondary, fontSize = 12.sp)
+                for ((id, label) in options) {
+                    val active = targetCurrent == id
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .border(1.dp, if (active) B48144Accent else B48144Edge, RoundedCornerShape(11.dp))
+                            .background(if (active) B48144Selected else B48144Card, RoundedCornerShape(11.dp))
+                            .clickable(enabled = canChoose && !active) {
+                                pendingBeforeGeneration = snapshot.generation
+                                beforeSource = sourceId
+                                beforeMode = modeId
+                                val accepted = if (key == "mode") vm.gatt.setOfficialInputTriggerEnabled(id == 1)
+                                    else vm.gatt.setOfficialInputTriggerSource(id)
+                                if (accepted) {
+                                    pendingControl = key
+                                    pendingTarget = id
+                                    setResult = "SET queued. Awaiting NEW typed GET."
+                                } else setResult = "SET not admitted. Refresh Input for a new typed baseline."
+                                Log.i("B4870InputTrigger", "ONE_SET_ATTEMPT key=$key target=$id admitted=$accepted beforeSource=$sourceId beforeMode=$modeId directTap=true")
+                                chosenControl = null
+                            }
+                            .padding(15.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(if (active) "◉" else "○", color = if (active) B48144Accent else B48144Secondary, fontSize = 19.sp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(label, color = if (canChoose || active) Color.White else B48144Secondary,
+                            fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        Text(if (active) "CURRENT" else if (canChoose) "TAP TO SET" else "READ ONLY", color = B48144Secondary, fontSize = 10.sp)
+                    }
+                }
+                if (!canChoose) Text("Read only: fresh typed GET, idle recorder and recorder availability required.",
+                    color = B48144Secondary, fontSize = 11.sp)
+                else Text("Stop recording first. Wait for fresh GET before another change.", color = B48144Secondary, fontSize = 11.sp)
+                TextButton(onClick = { chosenControl = null }, modifier = Modifier.fillMaxWidth()) { Text("Close", color = B48144Accent) }
             }
         }
     }
@@ -7158,6 +7871,7 @@ private fun AudioModuleScreen(vm: AtomosViewModel) {
         if (true) {
             AudioR2719FinalOptionLists(
                 deviceKey = selected?.address.orEmpty(),
+                connectionStatus = { B48174RecorderStatus(vm) },
                 linked = linked,
                 pane = pane,
                 onPane = { pane = it; sheetKey = null },
@@ -7446,7 +8160,7 @@ private fun AudioModuleScreen(vm: AtomosViewModel) {
                 }
             } ?: emptyList()
             val isPreviewing = r2657PreviewKey == openedKey && r2657PreviewValue != null
-            ModalBottomSheet(onDismissRequest = { sheetKey = null; r2665TrialArmed = false },
+            com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetKey = null; r2665TrialArmed = false },
                 containerColor = Color(0xFF071B20), contentColor = Color.White) {
                 Column(Modifier.fillMaxWidth().fillMaxHeight(0.75f)
                     .verticalScroll(rememberScrollState()).padding(18.dp),
@@ -7637,7 +8351,7 @@ private fun AudioModuleScreen(vm: AtomosViewModel) {
         }
         // All channel statuses and headphone-source choices live in ONE REC sheet.
         if (pane == "AUDIO" && sheetKey == "REC_GROUP") {
-            ModalBottomSheet(onDismissRequest = { sheetKey = null },
+            com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetKey = null },
                 containerColor = Color(0xFF071B20), contentColor = Color.White) {
                 Column(Modifier.fillMaxWidth().fillMaxHeight(0.84f)
                     .verticalScroll(rememberScrollState()).padding(18.dp),
@@ -8463,6 +9177,15 @@ private fun MediaModuleScreen(vm: AtomosViewModel) {
             AppHeader(title = "Media", subtitle = recorderName,
                 onBack = { vm.go(AtomosViewModel.Screen.REMOTE) })
         }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            B48174ModuleHeading("Media", remote.available && !transportUi.locked && !transportUi.recoveryRequired &&
+                transportUi.pendingAction == null && !batchBusy && !clipSwitchBusy &&
+                transportUi.mode == com.atomosremote.nativeapp.viewmodel.RemoteTransportUiController.Mode.PLAYBACK) {
+                vm.requestMediaK014ModeGetOnce()
+            }
+            B48174RecorderStatus(vm)
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             com.atomosremote.nativeapp.media.MediaModePlaybackScreen(
                 modifier = Modifier.fillMaxSize(),
@@ -8541,6 +9264,12 @@ private fun RecorderSettingsLoader(label: String, detail: String) {
     }
 }
 
+private fun b48169OutputScalar(page: com.atomosremote.nativeapp.output.OutputPageWireEvidence, field: Int): Int? {
+    if (!page.valid) return null
+    val value = page.fields.singleOrNull { it.number == field && it.wireType == 0 }?.value ?: return null
+    return value.removePrefix("uint=").toIntOrNull()?.takeIf { it >= 0 }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun OutputModuleScreen(vm: AtomosViewModel) {
@@ -8548,332 +9277,197 @@ private fun OutputModuleScreen(vm: AtomosViewModel) {
     val pairing by vm.tcsPairingState.collectAsState()
     val remote by vm.tcsRemoteState.collectAsState()
     val outputSnapshot by vm.outputSessionSnapshot.collectAsState()
-    val outputReadbackStatus by vm.outputReadbackStatus.collectAsState()
-    val lutReadback by vm.gatt.monitorLutState.collectAsState()
-    val hdrReadback by vm.gatt.outputHdrEnabled.collectAsState()
-    val downscaleRawId by vm.outputDownscaleRawId.collectAsState()
-    val cropRawId by vm.outputDciCropRawId.collectAsState()
-    val hdmiTcEnabled by vm.outputHdmiTimecodeEnabled.collectAsState()
-    // R23: only exact-length, typed 0x8644 pages from GATT reach this flow.
     val outputPageRaw by vm.gatt.outputPageRawR19.collectAsState()
+    val pageGeneration by vm.gatt.outputPageRxGenerationR23.collectAsState()
+    val pilotBusy by vm.gatt.b48170OutputBusy.collectAsState()
+    val pilotStatus by vm.gatt.b48170OutputStatus.collectAsState()
     val pageEvidence = remember(outputPageRaw) { OutputPageWireDecoder.decode(outputPageRaw) }
-    var outputPageBaseline by remember(selected?.address) { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { Log.i("AtomRemoteOutput45", "OUTPUT45 SCREEN MOUNTED") }
     val recorderName = selected?.let { vm.displayNameFor(it) } ?: "ATOMOS Recorder"
     val ready = pairing.acceptWritten && remote.available
-    // OUTPUT R14: the AG2 returned protobuf enum ID 0 for both scalar GETs.
-    // macOS app enum symbols identify the Rec.709 entry for HDR gamma / gamut.
-    // This is a display-only mapping; no option list or SET is inferred.
-    val hdr = when (val id = outputSnapshot.hdrTypeId) {
-        null -> "Not available"
-        0 -> "Rec.709"
-        else -> "ID $id (unmapped)"
+    val pending = "Not reported"
+    var sheet by remember(selected?.address) { mutableStateOf<String?>(null) }
+    var refresh by remember(selected?.address) { mutableIntStateOf(0) }
+    var pageLoading by remember(selected?.address) { mutableStateOf(false) }
+    var summaryStatus by remember(selected?.address) { mutableStateOf("") }
+    var pageBaseline by remember(selected?.address) { mutableStateOf<String?>(null) }
+    var baselineGeneration by remember(selected?.address) { mutableIntStateOf(vm.gatt.outputPageRxGenerationR23.value) }
+    val fresh = ready && pageGeneration > baselineGeneration && pageEvidence.valid
+    fun scalar(n: Int): Int? = if (ready && pageEvidence.valid) b48169OutputScalar(pageEvidence, n) else null
+    fun boolText(n: Int) = when (scalar(n)) { 0 -> "Off"; 1 -> "On"; else -> pending }
+    val scaleOptions = listOf("Disabled", "Enabled", "HDMI Auto")
+    val cropOptions = listOf("Disabled", "Enabled", "HDMI Auto")
+    val sdiOptions = listOf("Auto", "Level A", "Level B")
+    val hdrTypes = listOf("HDR10 (PQ)", "HLG", "Dolby", "V-Log", "S-Log3", "N-Log", "Canon Log 2", "L-Log")
+    val gamuts = listOf("Rec.709", "BT.2020", "DCI-P3", "Display", "V-Gamut", "S-Gamut3", "S-Gamut3.Cine", "Canon Cinema Gamut")
+    fun enumText(n: Int, names: List<String>) = scalar(n)?.let { names.getOrNull(it) ?: "Unmapped ($it)" } ?: pending
+    fun availableOutputOptions(field: Int, names: List<String>): List<String>? {
+        if (!fresh) return null
+        val raw = pageEvidence.fields.singleOrNull { it.number == field && it.wireType == 2 }
+            ?.value?.substringAfter("hex=", "") ?: return null
+        val nested = OutputPageWireDecoder.decode(raw)
+        if (!nested.valid || nested.fields.size != 1) return null
+        val packed = nested.fields.single().takeIf { it.number == 1 && it.wireType == 2 }
+            ?.value?.substringAfter("hex=", "") ?: return null
+        if (packed.length % 2 != 0 || packed.isEmpty()) return null
+        return packed.chunked(2).map { names.getOrNull(it.toIntOrNull(16) ?: -1) ?: return null }.distinct()
     }
-    val gamut = when (val id = outputSnapshot.gamutId) {
-        null -> "Not available"
-        0 -> "Rec.709"
-        else -> "ID $id (unmapped)"
+    fun pilotAllowed(key: String): Boolean = ready && fresh && !pilotBusy && !pageLoading && when (key) {
+        "sdi3gType" -> scalar(2) == 1 && (scalar(11) ?: -1) in 0..2
+        "timecode" -> scalar(14) == 1 && (scalar(6) ?: -1) in 0..1
+        "downscale" -> (scalar(4) ?: -1) in 0..2 && availableOutputOptions(16, scaleOptions)?.any { it != scaleOptions.getOrNull(scalar(4) ?: -1) } == true
+        "crop" -> (scalar(5) ?: -1) in 0..2 && availableOutputOptions(15, cropOptions)?.any { it != cropOptions.getOrNull(scalar(5) ?: -1) } == true
+        else -> false
     }
-    val signal = outputSnapshot.outputInfo?.takeIf { it.isNotBlank() } ?: "Not available"
-    val rows = listOf(
-        Triple("HDR Out", hdrReadback?.let { if (it) "On" else "Off" } ?: "Not reported", "hdrEnable"),
-        Triple("HDR Type", hdr, "hdrType"),
-        Triple("Gamut", gamut, "gamut"),
-        Triple("LUT Out", lutReadback.outputLutEnabled?.let { if (it) "On" else "Off" } ?: "Not reported", "lut"),
-        Triple("4K to HD Output", if (ready) downscaleRawId?.let { "ID $it (unmapped)" } ?: "Not available" else "Not available", "downscale"),
-        Triple("DCI Crop", if (ready) cropRawId?.let { "ID $it (unmapped)" } ?: "Not available" else "Not available", "crop"),
-        Triple("HDMI Timecode", if (ready) hdmiTcEnabled?.let { if (it) "On" else "Off" } ?: "Not available" else "Not available", "timecode"),
-        Triple("SDI Link Type", "Not available", "sdiLink"),
-        Triple("Output Signal", signal, "signal"),
-        Triple("HDMI Output", "Not available", "hdmiStatus"),
-        Triple("SDI Output", "Not available", "sdiStatus"),
-        Triple("OutputPage proof", if (ready && pageEvidence.valid) "${pageEvidence.bytes}B / ${pageEvidence.fields.size} fields" else "Not received", "pageProof")
+    // Exact HDp60 tuple captured in B48.170; scope to Output only.
+    val outputFormatRaw = pageEvidence.fields.singleOrNull { it.number == 3 && it.wireType == 2 }?.value?.substringAfter("hex=", "")
+    val format = if (ready) b48181FormatLabel(b48181NestedFormat(outputFormatRaw, 1)) else null
+    fun port(n: Int) = when (scalar(n)) { 0 -> "No output"; 1 -> format ?: "Valid / format not mapped"; else -> pending }
+    val hdrType = if (scalar(7) == 0 && scalar(8) == 0) "Rec.709 (HDR off)" else enumText(8, hdrTypes)
+    val groups = listOf(
+        "VIDEO OUT" to listOf(
+            Triple("HDMI Output", port(1), "hdmiStatus"),
+            Triple("SDI Output", port(2), "sdiStatus"),
+            Triple("SDI 3G Type", enumText(11, sdiOptions), "sdi3gType")
+        ),
+        "HDR" to listOf(
+            Triple("HDR Out", boolText(7), "hdrEnable"),
+            Triple("HDR Type", hdrType, "hdrType"),
+            Triple("Gamut", enumText(9, gamuts), "gamut"),
+            Triple("LUT Out", boolText(10), "lut")
+        ),
+        "OUTPUT OPTIONS" to listOf(
+            Triple("4K to HD Output", enumText(4, scaleOptions), "downscale"),
+            Triple("DCI Crop", enumText(5, cropOptions), "crop"),
+            Triple("HDMI Timecode", boolText(6), "timecode")
+        )
     )
-    var outputSheet by remember { mutableStateOf<String?>(null) }
-    // One readback-driven loader: no fake 2.4-second success timer.
-    // A bounded timeout prevents indefinite spinning if no correlated summary is returned.
-    val outputHasReadback = outputSnapshot.connected && (
-        outputSnapshot.rawSummaryAvailable || outputSnapshot.hdrTypeId != null ||
-            outputSnapshot.gamutId != null || !outputSnapshot.outputInfo.isNullOrBlank() ||
-            hdrReadback != null || lutReadback.outputLutEnabled != null
-    )
-    var outputRefreshGeneration by remember(selected?.address) { mutableIntStateOf(0) }
-    var outputReadbackTimedOut by remember(selected?.address, outputRefreshGeneration) { mutableStateOf(false) }
-    var outputMinEntryElapsed by remember(selected?.address, outputRefreshGeneration) { mutableStateOf(false) }
-    // OUTPUT R8: a confirmed no-readback timeout is not a success. Preserve the
-    // warning while Refresh starts a new loading attempt; do not invent values.
-    var outputReadbackEverTimedOut by remember(selected?.address) { mutableStateOf(false) }
-    LaunchedEffect(outputReadbackTimedOut, outputHasReadback) {
-        if (outputHasReadback) outputReadbackEverTimedOut = false
-        else if (outputReadbackTimedOut) outputReadbackEverTimedOut = true
-    }
-    val currentHasOutputReadback by rememberUpdatedState(outputHasReadback)
-    LaunchedEffect(selected?.address, ready, outputRefreshGeneration) {
-        outputReadbackTimedOut = false
-        outputMinEntryElapsed = false
-        Log.i("AtomRemoteOutput45", "OUTPUT LOADER START ready=$ready refresh=$outputRefreshGeneration")
+    LaunchedEffect(ready, selected?.address, refresh) {
         if (ready) {
-            vm.refreshOutputHardwareReadback()
-            delay(900L)
-            outputMinEntryElapsed = true
-            if (!currentHasOutputReadback) {
-                delay(8100L)
-                if (!currentHasOutputReadback) {
-                    outputReadbackTimedOut = true
-                    Log.i("AtomRemoteOutput45", "OUTPUT READBACK TIMEOUT readbackStatus=$outputReadbackStatus")
+            pageLoading = true
+            try {
+                val idle = kotlinx.coroutines.withTimeoutOrNull(30000L) {
+                    while (vm.gatt.b48170OutputBusy.value) kotlinx.coroutines.delay(250L)
+                    true
+                } == true
+                if (!idle || !vm.tcsRemoteState.value.available) return@LaunchedEffect
+                baselineGeneration = vm.gatt.outputPageRxGenerationR23.value
+                Log.i("B48169Output", "READBACK_START generation=$refresh baseline=$baselineGeneration")
+                if (vm.gatt.mediaU0512NegotiatedMtu() < 61) {
+                    vm.gatt.requestR21OutputPageMtu()
+                    kotlinx.coroutines.withTimeoutOrNull(2000L) {
+                        while (vm.gatt.mediaU0512NegotiatedMtu() < 61) kotlinx.coroutines.delay(60L)
+                    }
                 }
-            }
-        } else {
-            outputMinEntryElapsed = true
+                var queued = false
+                for (attempt in 1..18) {
+                    if (vm.gatt.probeR20OutputPageGetLocal()) { queued = true; break }
+                    kotlinx.coroutines.delay(300L)
+                }
+                if (queued) for (poll in 1..40) {
+                    if (vm.gatt.outputPageRxGenerationR23.value > baselineGeneration) break
+                    kotlinx.coroutines.delay(250L)
+                }
+                summaryStatus = if (vm.gatt.outputPageRxGenerationR23.value > baselineGeneration) "Fresh Output page received" else "Output GET incomplete; refresh again"
+            } finally { pageLoading = false }
         }
     }
-    val outputLoading = ready && (!outputMinEntryElapsed || (!outputHasReadback && !outputReadbackTimedOut))
-    // OUTPUT02/03: same visual/edit-sheet pattern as Input; no unsupported writes.
+    LaunchedEffect(fresh, pageGeneration) {
+        if (fresh) Log.i("B48169Output", "PAGE_UI generation=$pageGeneration raw=$outputPageRaw")
+    }
+    val allRows = groups.flatMap { it.second }
     ModuleShell(vm, AtomosViewModel.Screen.OUTPUT, "Output", recorderName) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("OUTPUT STATUS", color = Color(0xFF8B9497), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            Text(if (ready) "REMOTE READY" else "CONNECTING", color = if (ready) AtomosCyan else Color(0xFF93A6AA), fontSize = 11.sp)
-        }
-        if (outputLoading) {
-            RecorderSettingsLoader("Loading Output settings", "Waiting for recorder readback")
-            if (outputReadbackEverTimedOut) {
-                Text("Previous Output GET attempts returned no verified values. Retrying...",
-                    color = Color(0xFFD8B787), fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 12.dp, bottom = 8.dp))
-            }
-        } else if (ready && !outputHasReadback) {
-            Text(
-                "Recorder has not confirmed Output values. $outputReadbackStatus. Use Refresh to retry.",
-                color = Color(0xFFD8B787), fontSize = 12.sp,
-                modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
-            )
-        } else if (!ready) {
-            Text("Connect the recorder to load Output settings", color = Color(0xFF9CB1B6),
-                fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp, bottom = 8.dp))
-        }
-        if (!outputLoading) {
-        listOf(
-            "HDR OUTPUT" to rows.subList(0, 4),
-            "OUTPUT OPTIONS" to rows.subList(4, 8),
-            "OUTPUT SIGNAL" to rows.subList(8, 12)
-        ).forEach { (heading, sectionRows) ->
-            Text(heading, modifier = Modifier.padding(top = 16.dp, bottom = 10.dp), color = Color(0xFF91A4A8), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            sectionRows.forEachIndexed { index, entry ->
-                val (label, value, key) = entry
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 7.dp)
-                        .border(if (index == 0) 1.5.dp else 1.dp,
-                            if (index == 0) AtomosCyan else Color(0xFF30474E), RoundedCornerShape(12.dp))
-                        .background(Color(0xFF06161B), RoundedCornerShape(12.dp))
-                        .clickable {
-                            Log.i("AtomRemoteOutputR10", "SHEET_OPEN key=$key current=$value ready=$ready")
-                            outputSheet = key
+        B48174ModuleHeading("Output", ready && !pilotBusy && !pageLoading) { refresh += 1 }
+        B48174RecorderStatus(vm)
+        if (pilotBusy || pageLoading) RecorderSettingsLoader(if (pilotBusy) "Applying setting" else "Reading Output", if (pilotBusy) pilotStatus else "Waiting for recorder")
+        if (!pilotBusy && listOf("failed", "timeout", "not verified", "blocked", "mismatch", "not admitted", "incomplete", "differs").any { pilotStatus.contains(it, ignoreCase = true) }) Text(pilotStatus, color = B48144Secondary, fontSize = 11.sp)
+        groups.forEach { (heading, sectionRows) ->
+            Text(heading, color = B48144Secondary, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 16.dp, bottom = 10.dp))
+            sectionRows.forEach { (label, value, key) ->
+                Card(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).clickable { sheet = key },
+                    shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = B48144Card),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, B48144Edge)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 17.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                        Text("◇", color = B48144Accent, fontSize = 18.sp)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (value == pending || value == "Mapping pending") "Awaiting fresh GET" else if (pilotAllowed(key)) "Tap to change" else "Page mapping / read-only", color = B48144Secondary, fontSize = 11.sp)
                         }
-                        .padding(horizontal = 16.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("◇", color = AtomosCyan, fontSize = 21.sp)
-                    Spacer(Modifier.width(15.dp))
-                    Text(label, modifier = Modifier.weight(1f), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(value, modifier = Modifier.widthIn(max = 140.dp), color = if (index == 0) AtomosCyan else Color(0xFFCBD8DC), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.width(10.dp))
-                    Text("›", color = Color.White, fontSize = 24.sp)
+                        Text(value, color = if (value == pending || value == "Mapping pending") B48144Secondary else B48144Accent, fontSize = 12.sp,
+                            modifier = Modifier.widthIn(max = 142.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("›", color = Color.White, fontSize = 22.sp)
+                    }
                 }
             }
         }
-        } // End Output fields: never show setting cards while the shared loader is visible.
-        if (ready && !outputLoading) {
-            Text("Readback: $outputReadbackStatus", color = Color(0xFF93A6AA), fontSize = 11.sp,
-                modifier = Modifier.padding(top = 10.dp, bottom = 2.dp))
-        }
-        TextButton(onClick = { outputRefreshGeneration += 1 }, enabled = ready && !outputLoading, modifier = Modifier.fillMaxWidth()) {
-            Text("Refresh output readback", color = AtomosCyan, fontSize = 12.sp)
-        }
+
     }
-    // OUTPUT R10: every Output row has an Input-style bottom sheet showing the
-    // recorder's current value and *only* the options established by evidence.
-    // This phase is an inspection UI. No Output SET is emitted from these sheets:
-    // the previous LUT Output ON SET received 0xFFFF from the AG2.
-    if (!outputLoading && outputSheet != null) {
-        val sheetKey = outputSheet ?: ""
-        val selectedRow = rows.firstOrNull { it.third == sheetKey }
-        val isBooleanSetting = sheetKey == "hdrEnable" || sheetKey == "lut" || sheetKey == "timecode"
-        val confirmedBoolean: Boolean? = when (sheetKey) {
-            "hdrEnable" -> if (ready) hdrReadback else null
-            "lut" -> if (ready) lutReadback.outputLutEnabled else null
-            "timecode" -> if (ready) hdmiTcEnabled else null
-            else -> null
+    if (sheet != null) {
+        val key = sheet.orEmpty()
+        val row = allRows.firstOrNull { it.third == key }
+        val current = row?.second ?: pending
+        val options = when (key) {
+            "sdi3gType" -> sdiOptions
+            "hdrEnable", "lut", "timecode", "sdiCompatibility" -> listOf("Off", "On")
+            "hdrType" -> if (scalar(7) == 0 && scalar(8) == 0) listOf("Rec.709 (HDR off)") + hdrTypes else hdrTypes
+            "gamut" -> gamuts
+            "downscale" -> scaleOptions
+            "crop" -> cropOptions
+            else -> emptyList()
         }
-        val valueReported = when (sheetKey) {
-            "hdrEnable" -> ready && hdrReadback != null
-            "lut" -> ready && lutReadback.outputLutEnabled != null
-            "hdrType" -> ready && outputSnapshot.hdrTypeId != null
-            "gamut" -> ready && outputSnapshot.gamutId != null
-            "downscale" -> ready && downscaleRawId != null
-            "crop" -> ready && cropRawId != null
-            "timecode" -> ready && hdmiTcEnabled != null
-            "signal" -> ready && !outputSnapshot.outputInfo.isNullOrBlank()
-            "pageProof" -> ready && pageEvidence.valid
-            else -> false
-        }
-        val sheetStatus = when {
-            !ready -> "Recorder disconnected"
-            valueReported -> "Current value reported by recorder"
-            else -> "Device value not reported"
-        }
-        ModalBottomSheet(
-            onDismissRequest = { outputSheet = null },
-            containerColor = Color(0xFF06161B),
-            contentColor = Color.White
-        ) {
-            Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(11.dp)
-            ) {
-                Text(selectedRow?.first ?: "Output", color = Color.White,
-                    fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("CURRENT VALUE", modifier = Modifier.weight(1f),
-                        color = Color(0xFF93A6AA), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    Text(if (valueReported) "READ BACK" else "UNAVAILABLE",
-                        color = if (valueReported) AtomosCyan else Color(0xFFD8B787),
-                        fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                }
-                Text(if (ready) (selectedRow?.second ?: "Not available") else "Connect recorder",
-                    color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text(sheetStatus, color = Color(0xFF9CB1B6), fontSize = 11.sp)
-                if (sheetKey == "pageProof") {
-                    Text("Recorder-confirmed raw AppPolling.OutputPageGet (0x0644 / 0x8644). Protobuf field numbers are NOT proven setting labels.",
-                        color = Color(0xFF9CB1B6), fontSize = 11.sp)
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheet = null }, containerColor = B48144Card, contentColor = Color.White) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(row?.first ?: "Output GET evidence", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                if (key == "pageProof") {
+                    Text("0x0644 / 0x8644 typed page: ${if (pageEvidence.valid) "${pageEvidence.bytes} bytes" else "Not received"}", color = B48144Accent, fontSize = 12.sp)
                     if (pageEvidence.valid) {
-                        Text("${pageEvidence.bytes} bytes | ${pageEvidence.fields.size} top-level fields",
-                            color = AtomosCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        pageEvidence.fields.forEach { field ->
-                            Text("Field ${field.number} (wire ${field.wireType}): ${field.value}",
-                                color = Color(0xFFCBD8DC), fontSize = 11.sp)
-                        }
-                        OutlinedButton(onClick = {
-                            outputPageBaseline = outputPageRaw
-                            Log.i("AtomRemoteOutputR23", "AB_BASELINE_CAPTURE bytes=${pageEvidence.bytes} raw=$outputPageRaw")
-                        }, modifier = Modifier.fillMaxWidth()) {
-                            Text("Save current page as A/B baseline")
-                        }
-                        if (outputPageBaseline != null) {
-                            val diffs = OutputPageWireDecoder.differences(outputPageBaseline, outputPageRaw)
-                            Text("Changed wire fields vs saved baseline: ${diffs.size}",
-                                color = AtomosCyan, fontSize = 12.sp)
-                            diffs.forEach { diff ->
-                                Text(diff, color = Color(0xFFCBD8DC), fontSize = 11.sp)
-                            }
-                            Text("After changing ONE setting on the recorder itself, tap Refresh and reopen this sheet. Any changed field is an A/B candidate, not proof until reproduced.",
-                                color = Color(0xFF9CB1B6), fontSize = 11.sp)
-                        }
-                    } else {
-                        Text("A complete typed OutputPage response has not arrived.",
-                            color = Color(0xFFD8B787), fontSize = 12.sp)
+                        pageEvidence.fields.forEach { field -> Text("Field ${field.number}: ${field.value}", color = B48144Secondary, fontSize = 12.sp) }
+                        OutlinedButton(onClick = { pageBaseline = outputPageRaw }, modifier = Modifier.fillMaxWidth()) { Text("Save A/B baseline") }
+                        if (pageBaseline != null) OutputPageWireDecoder.differences(pageBaseline, outputPageRaw).forEach { diff -> Text(diff, color = B48144Secondary, fontSize = 12.sp) }
                     }
-                }
-                if (sheetKey == "lut") {
-                    val capability = when (lutReadback.outputLutAvailable) {
-                        true -> "LUT Output capability: reported available"
-                        false -> "LUT Output capability: reported unavailable"
-                        null -> "LUT Output capability: not reported"
-                    }
-                    Text(capability, color = Color(0xFF9CB1B6), fontSize = 11.sp)
-                }
-                HorizontalDivider(color = Color(0xFF30474E))
-                Text("OPTIONS", color = Color(0xFF93A6AA),
-                    fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                if (sheetKey == "pageProof") {
-                    Text("This screen is evidence only. No recorder SET is transmitted.",
-                        color = Color(0xFF9CB1B6), fontSize = 11.sp)
-                } else if (isBooleanSetting) {
-                    // Boolean choices are known from the official Output UI.
-                    // Their availability as *writable* options has NOT been verified.
-                    listOf(false, true).forEach { option ->
-                        val checked = confirmedBoolean == option
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .border(1.dp, if (checked) AtomosCyan else Color(0xFF30474E),
-                                    RoundedCornerShape(11.dp))
-                                .background(Color(0xFF102126), RoundedCornerShape(11.dp))
-                                .padding(horizontal = 14.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(if (option) "On" else "Off", modifier = Modifier.weight(1f),
-                                color = Color.White, fontSize = 14.sp)
-                            if (checked) {
-                                Text("CURRENT", color = AtomosCyan,
-                                    fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            } else {
-                                Text("READ ONLY", color = Color(0xFF819196), fontSize = 10.sp)
-                            }
-                        }
-                    }
-                    Text("These are the control's On/Off choices, not a confirmed writable option list. Changes are disabled until AG2 SET and post-SET GET pass.",
-                        color = Color(0xFF9CB1B6), fontSize = 11.sp)
-                    if (sheetKey == "lut") {
-                        Text("Previous LUT Out ON request was rejected (0xFFFF); no automatic retry.",
-                            color = Color(0xFFD8B787), fontSize = 11.sp)
-                    }
+                    TextButton(onClick = {
+                        val beforePage = vm.gatt.outputPageRxGenerationR23.value
+                        val queued = vm.gatt.probeR20OutputPageGetLocal()
+                        if (queued) baselineGeneration = beforePage
+                        summaryStatus = if (queued) "Page GET requested" else "Busy; retry after current GET"
+                        Log.i("B48149Mapping", "OUTPUT_PAGE_REQUEST queued=$queued")
+                    }, enabled = ready && !pilotBusy && !pageLoading, modifier = Modifier.fillMaxWidth()) { Text("Read Output page only", color = B48144Accent) }
+                    Text(summaryStatus, color = B48144Secondary, fontSize = 11.sp)
+                    Text("Combined summary: ${if (ready) outputSnapshot.outputInfo ?: pending else pending}", color = B48144Secondary, fontSize = 12.sp)
                 } else {
-                    // Show only the *current* recorder-returned scalar ID. The
-                    // supported-values list GET is still unmapped for this device.
-                    val enumId = when (sheetKey) {
-                        "hdrType" -> outputSnapshot.hdrTypeId
-                        "gamut" -> outputSnapshot.gamutId
-                        else -> null
-                    }
-                    if (enumId == 0) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .border(1.dp, AtomosCyan, RoundedCornerShape(11.dp))
-                                .background(Color(0xFF102126), RoundedCornerShape(11.dp))
-                                .padding(horizontal = 14.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Rec.709", modifier = Modifier.weight(1f),
-                                color = Color.White, fontSize = 14.sp)
-                            Text("CURRENT / ID 0", color = AtomosCyan,
-                                fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text("Current: $current", color = B48144Accent, fontSize = 12.sp)
+                    options.forEachIndexed { index, option ->
+                        val active = fresh && current == option
+                        val reportedAvailable = when (key) {
+                            "downscale" -> availableOutputOptions(16, scaleOptions)?.contains(option) == true
+                            "crop" -> availableOutputOptions(15, cropOptions)?.contains(option) == true
+                            else -> true
                         }
-                        Text("Recorder GET returned ID 0. Rec.709 is the matching official macOS enum label. Other supported options have not been reported.",
-                            color = Color(0xFF9CB1B6), fontSize = 11.sp)
+                        val canSet = pilotAllowed(key) && !active && reportedAvailable
+                        Row(Modifier.fillMaxWidth().clickable(enabled = canSet) {
+                            sheet = null
+                            val queued = vm.gatt.b48170TryOutputSet(key, index, pageGeneration)
+                            Log.i("B48170OutputSet", "UI_TAP key=$key target=$index queued=$queued")
+                        }.border(1.dp, if (active) B48144Accent else B48144Edge, RoundedCornerShape(11.dp))
+                            .background(if (active) B48144Selected else B48144Card, RoundedCornerShape(11.dp)).padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (active) "◉" else "○", color = if (active) B48144Accent else B48144Secondary, fontSize = 19.sp)
+                            Spacer(Modifier.width(12.dp))
+                            Text(option, color = Color.White, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                            Text(if (active) "CURRENT" else if (canSet) "TAP TO SET" else "READ ONLY", color = B48144Secondary, fontSize = 10.sp)
+                        }
                     }
-                    Row(
-                        Modifier.fillMaxWidth().border(1.dp, Color(0xFF30474E),
-                            RoundedCornerShape(11.dp)).padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Recorder option list not received yet",
-                            color = Color(0xFFB6C7CB), fontSize = 13.sp)
+                    if (key == "downscale" || key == "crop") {
+                        val available = if (key == "downscale") availableOutputOptions(16, scaleOptions) else availableOutputOptions(15, cropOptions)
+                        Text("Recorder available: ${available?.joinToString() ?: "Not reported"}. Only reported choices can be changed.", color = B48144Secondary, fontSize = 11.sp)
                     }
-                    Text(
-                        when (sheetKey) {
-                            "hdrType", "gamut", "downscale", "crop", "sdiLink" ->
-                                "Supported choices will be shown when a verified AG2 GET/list response is available. No guessed options are added."
-                            "signal", "hdmiStatus", "sdiStatus" ->
-                                "This item reports output status; it is not a writable setting."
-                            else -> "This item is read-only until its device protocol is verified."
-                        }, color = Color(0xFF9CB1B6), fontSize = 11.sp
-                    )
+                    else if (key == "sdiCompatibility") Text("Independent GET/SET mapping pending.", color = B48144Secondary, fontSize = 11.sp)
+                    else if (key in listOf("sdi3gType", "timecode")) Text("Stop recording before changing a setting.", color = B48144Secondary, fontSize = 11.sp)
+                    else if (options.isNotEmpty()) Text("Read only", color = B48144Secondary, fontSize = 11.sp)
+                    if (options.isEmpty()) Text("Recorder information", color = B48144Secondary, fontSize = 11.sp)
                 }
-                if (sheetKey in listOf("downscale", "crop", "timecode", "sdiLink", "signal", "hdmiStatus", "sdiStatus") && pageEvidence.valid) {
-                    Text("OutputPage response available (${pageEvidence.bytes} bytes, ${pageEvidence.fields.size} fields). This setting is not yet linked to a verified field number. Open OutputPage proof for raw evidence and A/B comparison.",
-                        color = Color(0xFFD8B787), fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        Log.i("AtomRemoteOutputR10", "SHEET_REFRESH key=$sheetKey")
-                        outputSheet = null
-                        outputRefreshGeneration += 1
-                    }, enabled = ready, modifier = Modifier.fillMaxWidth()
-                ) { Text("Refresh recorder values") }
-                TextButton(onClick = { outputSheet = null }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Close", color = AtomosCyan)
-                }
+                TextButton(onClick = { sheet = null }, modifier = Modifier.fillMaxWidth()) { Text("Close", color = B48144Accent) }
             }
         }
     }
@@ -8896,6 +9490,7 @@ private fun SettingsModuleScreen(vm: AtomosViewModel) {
 
     ModuleShell(vm, AtomosViewModel.Screen.SETTINGS, "Settings", recorderName) {
         com.atomosremote.nativeapp.ui.settings.SettingsS02Panel(
+            connectionStatus = { B48174RecorderStatus(vm) },
             recorderName = recorderName,
             modelCode = modelCode,
             bleAddress = selected?.address ?: "Not connected",
@@ -8907,12 +9502,62 @@ private fun SettingsModuleScreen(vm: AtomosViewModel) {
 
             s11RequestDateGet = { vm.gatt.b11RequestDateGetOnce() },
             s12RequestSettingsGet = { cmd -> vm.gatt.b12RequestMappedSettingsGetOnce(cmd) },
+            b4837SendOverlaySetOnce = { target, before -> vm.gatt.b4837TryOverlaySetOnce(target, before) },
+            b481902CoolingApply = { before, target ->
+                    vm.gatt.b481902ApplyCooling(before, target)
+                },
+                b48191PowerCall = { control, operation, expected ->
+                    vm.gatt.b48191Power(
+                        control, operation, expected
+                    )
+                },
+                b4839OverlayTxIdle = { vm.gatt.b4839OverlayTxIdle() },
+            b4839RearmOverlayAfterGet = { observed, freshAt -> vm.gatt.b4839RearmOverlayAfterGet(observed, freshAt) },
             b4767SendAirGluOffsetPilot = { target, before, source, tcSource ->
                 vm.gatt.b4767SendAirGluOffsetPilot(target, before, source, tcSource)
+            },
+            b48334ReadOffsetStatus = { vm.gatt.b48334ReadOffsetAdmissionStatus() },
+            b4834RearmOffsetAfterReadback = { value, source, tc, freshAt ->
+                vm.gatt.b4834RearmOffsetAfterReadback(value, source, tc, freshAt)
+            },
+            b48334CancelPendingOffset = { vm.gatt.b48334CancelPendingOffset() },
+            b4824SendSourceSetPilot = { target, before, source, counter, idle ->
+                vm.gatt.b4824SendTimecodeSourceOneShotPilot(target, before, source, counter, idle)
+            },
+            b4835SendDropFramePilot = { h, m, sec, frame, before, target, source ->
+                vm.gatt.b4835ReserveDropFrameOneShot(h, m, sec, frame, before, target, source)
+            },
+            b4836RearmDropFrameAfterReadback = { source, flag, freshAt ->
+                vm.gatt.b4836RearmDropFrameAfterVerifiedGet(source, flag, freshAt)
+            },
+            b4827SendCounterPlusOnePilot = { h, m, sec, frame, flag, source, selected, idle ->
+                vm.gatt.b4827ReserveRecordRunCounterPlusOne(h, m, sec, frame, flag, source, selected, idle)
+            },
+            b4828SendCounterEditPilot = { h, m, sec, frame, flag, source, targetH, targetM, targetS, idle ->
+                vm.gatt.b4828ReserveRecordRunCounterEdit(
+                    h, m, sec, frame, flag, source, targetH, targetM, targetS, idle)
+            },
+            // B48.29.1: re-arm ONLY after dual-GET readback proof, never TX here.
+            b48291RearmCounterAfterReadback = { source, h, m, sec, frame, flag ->
+                vm.gatt.b48291RearmCounterAfterVerifiedReadback(source, h, m, sec, frame, flag)
+            },
+            // B48.29.3: no-TX release only after a NEW dual GET of a DIFFERENT source.
+            b48293RearmForVerifiedNewSource = { failedSource, newSource ->
+                vm.gatt.b48293RearmForVerifiedNewSourceAfterMismatch(failedSource, newSource)
             },
             s61PreviewDateSetNoTx = { timestamp -> vm.gatt.b4761BuildDateSetPreviewNoTx(timestamp) },
             b4771SendDateSetPilot = { candidate, baseline ->
                 vm.gatt.b4771SendDateSetPilot(candidate, baseline)
+            },
+            b4811SendCombinedClockPilot = { candidate, baseline ->
+                vm.gatt.b4811SendCombinedClockPilot(candidate, baseline)
+            },
+            // Readback proof re-arms the existing CLOCK reservation; no SET here.
+            b4819f2RearmClockAfterReadback = { target, raw, sent, rx, offset ->
+                vm.gatt.b4819f2RearmClockAfterReadback(target, raw, sent, rx, offset)
+            },
+            b4817RequestFormatSetOnce = { preservedDateOrder, currentFormat, targetFormat ->
+                vm.gatt.b4817RequestFormatSetOnce(preservedDateOrder, currentFormat, targetFormat)
             },
             s05RefreshExistingBootstrap = { vm.gatt.refreshOfficialRecorderState() },
             s11ReadLiveGattEvents = { vm.gatt.events.value }
@@ -9120,6 +9765,50 @@ private fun RemoteTransportButton(
             letterSpacing = 0.35.sp,
             maxLines = 1
         )
+    }
+}
+
+// B48.174: shared presentation only. All connected modules observe the same recovery state.
+@Composable
+internal fun B48174RecorderStatus(vm: AtomosViewModel) {
+    val ui by vm.remoteTransportUiState.collectAsState()
+    val pairing by vm.tcsPairingState.collectAsState()
+    val remote by vm.tcsRemoteState.collectAsState()
+    val gatt by vm.gattState.collectAsState()
+    val disconnected = gatt == "idle" || gatt == "disconnected" ||
+        gatt.startsWith("error:") || gatt.startsWith("service-error:")
+    val ready = pairing.acceptWritten && remote.available && !disconnected
+    val recovery = ui.recoveryRequired
+    if (recovery) {
+        RemoteTransportStatusBanner(
+            message = ui.error ?: ui.message ?: "Recorder connection ended. Recover Remote before sending another command.",
+            isError = true,
+            showRecover = true,
+            onRecover = vm::recoverRemoteSessionFromUi
+        )
+    } else {
+        Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+            color = Color(0xFF071216), border = androidx.compose.foundation.BorderStroke(1.dp, B48144Edge)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(8.dp).background(if (ready) B48144Accent else B48144Secondary, CircleShape))
+                Spacer(Modifier.width(9.dp))
+                Text(if (ready) "Recorder connected" else "Waiting for recorder",
+                    color = if (ready) B48144Accent else B48144Secondary,
+                    fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun B48174ModuleHeading(title: String, enabled: Boolean, onRefresh: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.weight(1f))
+        TextButton(onClick = onRefresh, enabled = enabled) {
+            Text("Refresh", color = if (enabled) B48144Accent else B48144Secondary)
+        }
     }
 }
 

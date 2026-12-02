@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 @Composable
 internal fun AudioR2719FinalOptionLists(
     deviceKey: String,
+    connectionStatus: @Composable () -> Unit,
     linked: Boolean,
     pane: String,
     onPane: (String) -> Unit,
@@ -49,7 +50,7 @@ internal fun AudioR2719FinalOptionLists(
     onA12Pilot: (String, Int) -> Boolean,
     onRecordOneShot: (Int, Boolean) -> Boolean
 ) {
-    val cyan = Color(0xFF51DBE7)
+    val cyan = Color(0xFF49D5E1)
     val muted = Color(0xFF98B0B5)
     val amber = Color(0xFFDCBD86)
     val evidence by evidenceFlow.collectAsState()
@@ -98,6 +99,20 @@ internal fun AudioR2719FinalOptionLists(
         }
     }
 
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        listOf("AUDIO" to "Audio", "MIC_LINE" to "Mic / Line").forEach { (key, label) ->
+            Surface(modifier = Modifier.weight(1f).height(38.dp).clickable { onPane(key) },
+                color = if (pane == key) Color(0xFF0A2B30) else Color(0xFF081115),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(if (pane == key) 1.5.dp else 1.dp, if (pane == key) cyan else Color(0xFF1F343A))) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(label.uppercase(), color = if (pane == key) Color.White else muted,
+                        fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("RECORDER AUDIO", fontSize = 17.sp, color = Color.White, fontWeight = FontWeight.Bold)
@@ -118,23 +133,10 @@ internal fun AudioR2719FinalOptionLists(
             }
         }, enabled = linked && !audioBusy) { Text("Refresh", color = cyan) }
     }
+    connectionStatus()
     if (audioBusy) LinearProgressIndicator(
         modifier = Modifier.fillMaxWidth().height(3.dp),
         color = cyan, trackColor = Color(0xFF244044))
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        listOf("AUDIO" to "Audio", "MIC_LINE" to "Mic / Line").forEach { (key, label) ->
-            Surface(modifier = Modifier.weight(1f).clickable { onPane(key) },
-                color = if (pane == key) Color(0xFF10383B) else Color(0xFF0A181C),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, if (pane == key) cyan else Color(0xFF2E4850))) {
-                Box(Modifier.padding(vertical = 14.dp), contentAlignment = Alignment.Center) {
-                    Text(label, color = if (pane == key) cyan else muted,
-                        fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-            }
-        }
-    }
-
     var sheet by remember(deviceKey, pane) { mutableStateOf<String?>(null) }
     if (pane == "AUDIO") {
         R2719Section("LEVELS")
@@ -316,13 +318,13 @@ internal fun AudioR2719FinalOptionLists(
             Log.i("AtomRemoteAudioB0137", "UI_DIRECT_REQUEST name=$label target=$target " +
                 "queuedUnverified=true optimistic=false")
         }
-        ModalBottomSheet(onDismissRequest = { sheet = null },
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheet = null },
             containerColor = Color(0xFF071B20), contentColor = Color.White) {
             Column(Modifier.fillMaxWidth().fillMaxHeight(if (opened == "analogRec") 0.86f else 0.72f)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(title, fontSize = 20.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                Text(title, fontSize = 19.sp, color = Color.White, fontWeight = FontWeight.Bold)
                 Text("Current: " + when(opened) {
                     "phones" -> page?.phonesLevel?.toString() ?: "--"
                     "orientation" -> current?.let { if (it == 0) "Vertical" else if (it == 1) "Horizontal" else "--" } ?: "--"
@@ -334,7 +336,7 @@ internal fun AudioR2719FinalOptionLists(
                     "audioDelay" -> delayFrames?.let { "$it fr" } ?: "--"
                     "analogRec" -> source?.let { R2719SourceLabel(it) } ?: "--"
                     else -> "Unavailable"
-                }, color = cyan, fontSize = 13.sp)
+                }, color = cyan, fontSize = 12.sp)
                 if (feedback.isNotBlank()) Text(feedback, color = if (pendingKind == null) muted else amber,
                     fontSize = 12.sp)
                 if (pendingKind != null) LinearProgressIndicator(
@@ -540,7 +542,7 @@ private fun R2719Section(label: String) {
 
 @Composable
 private fun R2719Row(label: String, value: String, subtitle: String, onClick: () -> Unit) {
-    val cyan = Color(0xFF51DBE7)
+    val cyan = Color(0xFF49D5E1)
     Surface(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         color = Color(0xFF06161B), shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, Color(0xFF30474E))) {
@@ -567,7 +569,7 @@ private fun R2719Row(label: String, value: String, subtitle: String, onClick: ()
 private fun R2719Choice(label: String, selected: Boolean,
                         greyedOut: Boolean = false, note: String = "",
                         onClick: (() -> Unit)? = null) {
-    val cyan = Color(0xFF51DBE7)
+    val cyan = Color(0xFF49D5E1)
     val color = when {
         greyedOut -> Color(0xFF7A8588)
         selected -> cyan
@@ -576,15 +578,15 @@ private fun R2719Choice(label: String, selected: Boolean,
     Surface(modifier = Modifier.fillMaxWidth().then(
         if (onClick != null && !greyedOut) Modifier.clickable(onClick = onClick) else Modifier
     ), color = if (greyedOut)
-        Color(0xFF0A1619) else if (selected) Color(0xFF11383C) else Color(0xFF0A2227),
+        Color(0xFF071216) else if (selected) Color(0xFF0A2B30) else Color(0xFF071216),
         shape = RoundedCornerShape(11.dp),
-        border = BorderStroke(1.dp, if (selected) cyan else Color(0xFF2C474D))) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp),
+        border = BorderStroke(1.dp, if (selected) cyan else Color(0xFF254048))) {
+        Row(Modifier.fillMaxWidth().padding(15.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text(if (selected) "◉" else "○", color = color, fontSize = 16.sp)
+            Text(if (selected) "◉" else "○", color = if (selected) cyan else Color(0xFF91A2A6), fontSize = 19.sp)
             Spacer(Modifier.width(12.dp))
             Text(label, modifier = Modifier.weight(1f), color = color,
-                fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                fontSize = 14.sp, fontWeight = FontWeight.Normal)
             if (note.isNotEmpty()) Text(note, color = Color(0xFF8FA5A9), fontSize = 10.sp)
         }
     }

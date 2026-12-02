@@ -64,18 +64,21 @@ object InputEditCatalog {
         Option(2, "HDMI Compatibility")
     )
 
+    // B48.62 official Mac binary (x86_64 + ARM64) uses wire IDs 1..11.
+    // These are protocol constants, not a Shogun-supported capability list.
+    // The B48.62 CODEC pilot permits ONLY observed ON IDs 7 and 8.
     val triggerSourceOptions = listOf(
-        Option(0, "None"),
-        Option(1, "Panasonic"),
-        Option(2, "RED Epic"),
-        Option(3, "Sony"),
-        Option(4, "Canon"),
-        Option(5, "ARRI"),
-        Option(6, "HDMI Auto"),
-        Option(7, "Timecode"),
-        Option(8, "Ikegami"),
-        Option(9, "Panasonic Type 3"),
-        Option(10, "JVC")
+        Option(1, "None"),
+        Option(2, "Panasonic"),
+        Option(3, "RED Epic"),
+        Option(4, "Sony"),
+        Option(5, "Canon"),
+        Option(6, "ARRI"),
+        Option(7, "HDMI Auto"),
+        Option(8, "Timecode"),
+        Option(9, "Ikegami"),
+        Option(10, "Panasonic Type 3"),
+        Option(11, "JVC")
     )
 
     val hdrCameraOptions = listOf(
@@ -138,7 +141,8 @@ object InputEditCatalog {
         Option(36, "Flat"),
         Option(37, "L-Log"),
         Option(38, "Canon R5 12-bit"),
-        Option(39, "Canon R5 10-bit")
+        Option(39, "Canon R5 10-bit"),
+        Option(41, "F-Log2")
     )
 
 
@@ -171,7 +175,8 @@ object InputEditCatalog {
         Option(25, "Fujifilm RAW"),
         Option(26, "Sigma RAW"),
         Option(27, "Olympus RAW"),
-        Option(28, "OM Digital RAW")
+        Option(28, "OM Digital RAW"),
+        Option(29, "ARRI Wide Gamut 4")
     )
 
     val inputRangeOptions = listOf(

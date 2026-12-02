@@ -3,11 +3,9 @@ package com.atomosremote.nativeapp.input
 object InputExtendedReadPlan {
     data class Probe(val key: String, val commandId: Int, val label: String)
 
+    // B48.143: confirmed and visible fields first, slow/optional probes last.
+    // No opcodes changed and no additional TX paths added. PacketLink stays serial.
     val probes = listOf(
-        // Change state first for safe refresh.
-        Probe("changeId", 0x0083, "Input Change"),
-
-        // Previously UI-only/partial values now explicitly queried.
         Probe("hdmiStandard", 0x0069, "HDMI Standard"),
         Probe("triggerSource", 0x006B, "Trigger Source"),
         Probe("triggerEnabled", 0x006D, "Trigger Enabled"),
@@ -15,21 +13,18 @@ object InputExtendedReadPlan {
         Probe("hdrGamma", 0x0075, "Gamma"),
         Probe("hdrGamut", 0x0077, "Gamut"),
         Probe("hdrAuto", 0x0079, "HDR Auto"),
-
-        // Capability lists.
-        Probe("hdrCameraList", 0x007B, "Camera Options"),
-        Probe("hdrGammaList", 0x007C, "Gamma Options"),
-        Probe("hdrGamutList", 0x007D, "Gamut Options"),
-
-        // 20.03.6.10-6.12.
+        Probe("rawStatus", 0x0084, "RAW Input"),
+        Probe("hdmiStandardList", 0x0086, "HDMI Standard Options"),
         Probe("sdiLink", 0x007F, "SDI Link"),
         Probe("activeSdiSource", 0x0080, "Active SDI Source"),
         Probe("inputRange", 0x0081, "Input Range"),
-        Probe("rawStatus", 0x0084, "RAW Input"),
+        // B48.136-B48.139 evidence: these often return no matching typed RX.
+        // Keep them read-only for diagnostics, but never delay the main UI values.
+        Probe("hdrCameraList", 0x007B, "Camera Options"),
+        Probe("hdrGammaList", 0x007C, "Gamma Options"),
+        Probe("hdrGamutList", 0x007D, "Gamut Options"),
         Probe("cameraMetadata", 0x0085, "Camera Metadata"),
-
-        // HDMI capability list.
-        Probe("hdmiStandardList", 0x0086, "HDMI Standard Options")
+        Probe("changeId", 0x0083, "Input Change")
     )
 
     /**
@@ -41,7 +36,7 @@ object InputExtendedReadPlan {
         body: ByteArray,
         printable: String?
     ): String {
-        val field1 = InputProtoReader.fieldVarint(body, 1)
+        val field1 = InputProtoReader.scalarFieldVarint(body, 1)
 
         return when (key) {
             "changeId" -> "Synced"
@@ -80,18 +75,18 @@ object InputExtendedReadPlan {
                     ?: "Recorder value received"
 
             "sdiLink" ->
-                InputOfficialEnumNames.linkState(field1) ?: "Recorder value received"
+                InputOfficialEnumNames.linkState(field1) ?: "GET mapping pending"
 
             "activeSdiSource" ->
-                InputOfficialEnumNames.activeSdiSource(field1) ?: "Recorder value received"
+                InputOfficialEnumNames.activeSdiSource(field1) ?: "GET mapping pending"
 
             "inputRange" ->
-                InputOfficialEnumNames.range(field1) ?: "Recorder value received"
+                InputOfficialEnumNames.range(field1) ?: "GET mapping pending"
 
             "rawStatus" -> {
                 val enabled = InputOfficialEnumNames.enabled(field1)
                 val rawType = InputOfficialEnumNames.rawType(
-                    InputProtoReader.fieldVarint(body, 2)
+                    InputProtoReader.scalarFieldVarint(body, 2)
                 )
                 when {
                     enabled == "Off" -> "Off"

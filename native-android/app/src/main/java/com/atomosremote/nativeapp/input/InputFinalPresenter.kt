@@ -18,6 +18,9 @@ object InputFinalPresenter {
 
     fun current(value: String): FinalValue {
         return when {
+            value == "GET mapping pending" ->
+                FinalValue(value, verified = false)
+
             value == "Not reported by recorder" ->
                 FinalValue("Not reported by recorder", verified = false)
 
@@ -30,6 +33,57 @@ object InputFinalPresenter {
             else ->
                 FinalValue(value, verified = true)
         }
+    }
+
+    // B48.147: restore visibility without guessing the current scalar from a list.
+    fun receivedReadback(value: String, rawHex: String?): FinalValue {
+        if (value != "GET mapping pending") return current(value)
+        val bytes = rawHex?.takeIf { it.length % 2 == 0 && it.isNotEmpty() }?.let { hex ->
+            runCatching { hex.chunked(2).map { it.toInt(16) } }.getOrNull()
+        } ?: return current(value)
+        // Only count a complete field-1 length-delimited payload interpreted as varints.
+        // Its meaning (options, nested message, or actual setting) remains unverified.
+        val count = if (bytes.size >= 3 && bytes[0] == 10 && bytes[1] == bytes.size - 2 && bytes[1] < 128 && bytes.last() < 128) {
+            val payload = bytes.drop(2)
+            if (payload.all { it < 128 }) payload.size else null
+        } else null
+        return FinalValue(
+            if (count != null) "$count data ${if (count == 1) "entry" else "entries"} received" else "GET data received",
+            verified = false, capabilityOnly = true
+        )
+    }
+
+    data class EntryEvidence(val entries: List<Int>, val currentId: Int?)
+
+    // B48.148: only exact scalar field-1 or complete packed field-1 evidence.
+    // Packed data has no selected marker, and may be an opaque nested message.
+    fun inspectEntries(rawHex: String?): EntryEvidence {
+        val empty = EntryEvidence(emptyList(), null)
+        val raw = rawHex ?: return empty
+        if (raw.length !in 4..1024 || raw.length % 2 != 0 || !raw.all { it in "0123456789abcdefABCDEF" }) return empty
+        val bytes = raw.chunked(2).map { it.toInt(16) }
+        var pos = 1
+        fun readVarint(): Int? {
+            var value = 0L
+            var shift = 0
+            while (pos < bytes.size && shift <= 28) {
+                val x = bytes[pos++]
+                value = value or ((x and 127).toLong() shl shift)
+                if (x < 128) return value.takeIf { it <= Int.MAX_VALUE }?.toInt()
+                shift += 7
+            }
+            return null
+        }
+        if (bytes[0] == 8) {
+            val id = readVarint() ?: return empty
+            return if (pos == bytes.size) EntryEvidence(listOf(id), id) else empty
+        }
+        if (bytes[0] != 10) return empty
+        val count = readVarint() ?: return empty
+        if (count <= 0 || count != bytes.size - pos) return empty
+        val entries = mutableListOf<Int>()
+        while (pos < bytes.size) entries.add(readVarint() ?: return empty)
+        return EntryEvidence(entries, null)
     }
 
     fun capability(value: String, rawHex: String?): FinalValue {

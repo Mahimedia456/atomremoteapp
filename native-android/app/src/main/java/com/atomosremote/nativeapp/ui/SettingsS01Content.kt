@@ -45,7 +45,7 @@ import java.util.Locale
 private val SettingsBg = Color(0xFF0D1215)
 private val SettingsMuted = Color(0xFF93A1A5)
 private val SettingsGreen = Color(0xFF719579)
-private val SettingsCyan = Color(0xFF19E7D3)
+private val SettingsCyan = Color(0xFF49D5E1)
 
 private enum class SettingsS01Tab(val title: String) {
     TIME_DATE("Time & Date"), TIMECODE("Timecode"), INFO("Info")

@@ -22,12 +22,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDefaults
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -52,16 +54,382 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 // Settings S02 is readback-first. B47.69 supports a guarded, source-5-only
 // integer AirGlu Offset 0..20 experiment with required post-SET GET and physical
 // confirmation. Other writes (Date, zone, factory reset) remain locked.
 // Neither SwiftProtobuf zero serialization nor positive >2 is hardware proven.
-private val S02Cyan = Color(0xFF19E7D3)
+private val S02Cyan = Color(0xFF49D5E1)
 private val S02Bg = Color(0xFF071216)
-private val S02Row = Color(0xFF09171B)
-private val S02Muted = Color(0xFF81969B)
-private val S02Border = Color(0xFF1A353C)
+private val S02Row = Color(0xFF11252A)
+private val S02Muted = Color(0xFF91A2A6)
+private val S02Border = Color(0xFF254048)
+
+
+// B48.37: Overlay GET is a bounded read-only candidate from the Mac
+// MonitorOverlayEnableGet/Set family. The request/response mapping is STATIC,
+// not a Shogun Ultra AG2 hardware-proven pair until a real 0x02BF RX arrives.
+// B48.39: read timestamp is from actual typed recorder RX (monotonic),
+// not from an attempted GET/queue request.
+private data class B4837OverlayRx(val state: Int?, val status: String, val readAtMs: Long? = null)
+
+// One bounded wait for operator-requested SET admission. This never sends
+// a GET or SET and cannot automatically retransmit a queued write.
+private suspend fun b4839WaitForOverlaySetAdmission(isIdle: () -> Boolean): Boolean {
+    repeat(25) {
+        if (isIdle()) return true
+        kotlinx.coroutines.delay(200L)
+    }
+    return false
+}
+
+private suspend fun b4837FetchOverlay(
+    requestGet: () -> Boolean,
+    readEvents: () -> List<String>
+): B4837OverlayRx {
+    var baseline = readEvents()
+    var queued = false
+    for (attempt in 1..12) {
+        baseline = readEvents()
+        if (requestGet()) { queued = true; break }
+        kotlinx.coroutines.delay(320L)
+    }
+    if (!queued) return B4837OverlayRx(null, "GET not queued (transport busy). No SET sent")
+    val pattern = Regex("""REMOTE PAYLOAD local=(true|false) packetId=(\d+) payloadLen=(\d+) messageType=(\d+) data=([0-9A-Fa-f]*)""")
+    for (sample in 1..30) {
+        kotlinx.coroutines.delay(230L)
+        val current = readEvents()
+        val delta = b02EventDelta(baseline, current)
+        for (line in delta) {
+            val m = pattern.find(line) ?: continue
+            val type = m.groupValues[4].toIntOrNull() ?: continue
+            if ((type and 0x7FFF) != 0x02BF) continue
+            val bytes = m.groupValues[3].toIntOrNull() ?: continue
+            val hex = m.groupValues[5].uppercase(java.util.Locale.US)
+            if (bytes < 0 || bytes > 64 || hex.length != bytes * 2) continue
+            val decoded = b4715DecodeWire("RX type=0x82BF raw=$hex", "0x82BF")
+            val value = decoded?.get(1)?.toInt()
+            if (value != null && value in 0..1 && decoded?.keys == setOf(1)) {
+                android.util.Log.i("AtomRemoteB4837", "OVERLAY_GET_RX type=0x${type.toString(16)} state=$value raw=$hex source=recorder")
+                return B4837OverlayRx(value, "Fresh Overlay GET: ${if (value == 1) "ON" else "OFF"}", android.os.SystemClock.elapsedRealtime())
+            }
+            android.util.Log.i("AtomRemoteB4837", "OVERLAY_GET_RAW_UNTYPED type=0x${type.toString(16)} bytes=$bytes raw=$hex")
+            return B4837OverlayRx(null, "RX 0x02BF received but bool field 1 not confirmed; raw=$hex. SET locked")
+        }
+    }
+    return B4837OverlayRx(null, "GET queued; no matching 0x02BF readback within bounded window. SET locked")
+}
+
+// B48.10: Current editable numeric value between PREVIOUS and NEXT actions.
+// One press = one unit, only on the draft. SET never occurs from these buttons.
+@Composable
+private fun B4810NumberStepper(
+    label: String, value: String, onPrevious: () -> Unit, onNext: () -> Unit
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, modifier = Modifier.width(64.dp), color = S02Muted, fontSize = 13.sp)
+        OutlinedButton(onClick = onPrevious, modifier = Modifier.width(64.dp)) { Text("-") }
+        Text(value, modifier = Modifier.weight(1f),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            fontWeight = FontWeight.Bold, fontSize = 20.sp, color = S02Cyan)
+        OutlinedButton(onClick = onNext, modifier = Modifier.width(64.dp)) { Text("+") }
+    }
+}
+
+
+/** B48.11. DateGet is UTC-like; the recorder-selected zone is not exposed.
+ * The typed PHYSICAL recorder screen gives a session-only observed offset.
+ * This is not a timezone claim or hardware-validated 0x04B8 SET serializer.
+ */
+private data class B4811PreparedClock(
+    val rawTarget: String?, val status: String, val offsetSeconds: Long?
+)
+private fun b4811PrepareCombinedClock(
+    rawGet: String?, rxAgeMs: Long?, physicalScreen: String,
+    desiredWall: LocalDateTime
+): B4811PreparedClock {
+    fun blocked(reason: String) = B4811PreparedClock(null, reason, null)
+    if (rawGet.isNullOrBlank() || rxAgeMs == null || rxAgeMs !in 0L..60000L)
+        return blocked("Tap GET recorder first (60 second limit)")
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val raw = runCatching { LocalDateTime.parse(rawGet.trim(), fmt) }.getOrNull()
+        ?: return blocked("Recorder GET timestamp invalid")
+    val seen = runCatching { LocalDateTime.parse(physicalScreen.trim(), fmt) }.getOrNull()
+        ?: return blocked("Enter physical Shogun date AND time: YYYY-MM-DD HH:mm:ss")
+    val ageAdjusted = raw.plusNanos(rxAgeMs * 1000000L)
+    val offsetObserved = java.time.Duration.between(ageAdjusted, seen).seconds
+    // Every normal civil UTC offset is divisible by 15 minutes. Reject a
+    // mismatched physical timestamp instead of manufacturing a timezone.
+    val nearestQuarter = Math.round(offsetObserved.toDouble() / 900.0) * 900L
+    if (nearestQuarter !in (-12L * 3600L)..(14L * 3600L) ||
+        kotlin.math.abs(offsetObserved - nearestQuarter) > 150L)
+        return blocked("Physical Shogun clock does not match fresh GET. Recheck screen/timezone")
+    val target = desiredWall.minusSeconds(nearestQuarter)
+    val seconds = java.time.Duration.between(raw, target).seconds
+    if (seconds == 0L || kotlin.math.abs(seconds) > 48L * 3600L)
+        return blocked("Experimental SET accepts only a changed clock within 48 hours")
+    return B4811PreparedClock(target.format(fmt),
+        "READY FOR ONE-SHOT TEST: physical offset ${nearestQuarter / 60L} min; " +
+            "UTC-like candidate only, recorder ACK unverified", nearestQuarter)
+}
+
+
+/** B48.16: Repair an incorrect physical Shogun time, without changing its date.
+ * Prior hardware DATE test: local-wall DateSet produced raw GET = wall -05:00.
+ * That POST-SET convention does NOT imply the existing broken clock's physical
+ * time must equal raw GET +05:00. Accept a separately confirmed physical/raw
+ * observation for the BEFORE baseline, and use phone's automatic +05:00 zone
+ * only to predict the AFTER GET. No command is sent by this pure function.
+ */
+private fun b4816PrepareTimeRepairCandidate(
+    rawGet: String?, rxAgeMs: Long?, physicalScreen: String,
+    desiredWall: LocalDateTime
+): B4811PreparedClock {
+    fun blocked(reason: String) = B4811PreparedClock(null, "TIME BLOCKED: $reason; NO TX", null)
+    if (rawGet.isNullOrBlank() || rxAgeMs == null || rxAgeMs !in 0L..45000L)
+        return blocked("refresh recorder GET; 45-second limit")
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val raw = runCatching { LocalDateTime.parse(rawGet.trim(), fmt) }.getOrNull()
+        ?: return blocked("invalid recorder GET")
+    val physical = runCatching { LocalDateTime.parse(physicalScreen.trim(), fmt) }.getOrNull()
+        ?: return blocked("enter actual Shogun physical YYYY-MM-DD HH:mm:ss in 24H format")
+    val elapsedRaw = raw.plusNanos(rxAgeMs * 1000000L)
+    val observedSeconds = java.time.Duration.between(elapsedRaw, physical).seconds
+    val observedQuarter = Math.round(observedSeconds.toDouble() / 900.0) * 900L
+    if (observedQuarter !in (-12L * 3600L)..(14L * 3600L) ||
+        kotlin.math.abs(observedSeconds - observedQuarter) > 150L)
+        return blocked("physical clock sample does not correlate with fresh GET; recheck input")
+    if (physical.toLocalDate() != desiredWall.toLocalDate())
+        return blocked("TIME SET must preserve physical Shogun calendar date")
+    // Don't assume Karachi by label: query the phone's current automatic zone.
+    // The +05:00 *post-write* convention is currently proven only in this zone.
+    val phoneOffset = java.time.ZoneId.systemDefault().rules
+        .getOffset(java.time.Instant.now()).totalSeconds.toLong()
+    if (phoneOffset != 18000L)
+        return blocked("phone UTC offset is not +05:00; Shogun after-write rule not calibrated")
+    val correction = java.time.Duration.between(physical, desiredWall).seconds
+    if (correction == 0L) return blocked("Shogun physical time already matches selected time")
+    if (kotlin.math.abs(correction) > 12L * 3600L)
+        return blocked("manual/phone clock correction exceeds +/-12 hours; physical restore required")
+    // Existing atomic one-shot sender remains authoritative for admission.
+    val candidate = desiredWall.format(fmt)
+    val predictedPostGet = desiredWall.minusSeconds(phoneOffset).format(fmt)
+    return B4811PreparedClock(candidate,
+        "B48.16 TIME REPAIR candidate=$candidate; physical/raw BEFORE offset=" +
+            "${observedQuarter / 60} min (not assumed +300); correction=${correction}s; " +
+            "predicted AFTER raw=$predictedPostGet; no TX until final CONFIRM", phoneOffset)
+}
+
+// B48.14: Hardware observation (B48.13) showed sending 2026-11-11 10:26:27
+// produced UTC-like GET 2026-11-11 05:26:43, 5h earlier. This is evidence
+// the recorder may interpret the DateSet text as its LOCAL wall clock.
+// TIME-only pilot therefore sends the requested wall clock as-is, not UTC-
+// shifted a second time. Restrict to physically calibrated +05:00 Shogun,
+// same calendar date, +/- 6h adjustment, fresh GET and all existing gates.
+private fun b4814PrepareTimeWallCandidate(
+    rawGet: String?, rxAgeMs: Long?, physicalScreen: String,
+    desiredWall: LocalDateTime
+): B4811PreparedClock {
+    fun blocked(message: String) = B4811PreparedClock(null, message, null)
+    val calibrated = b4811PrepareCombinedClock(rawGet, rxAgeMs, physicalScreen, desiredWall)
+    if (calibrated.rawTarget == null) return calibrated
+    val offset = calibrated.offsetSeconds ?: return blocked("Missing physical clock calibration; NO TX")
+    if (offset != 18000L) return blocked(
+        "TIME SET pilot requires physically measured +05:00 offset; measured ${offset/60} min; NO TX")
+    val parser = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val raw = runCatching { LocalDateTime.parse(rawGet!!.trim(), parser) }.getOrNull()
+        ?: return blocked("Invalid fresh recorder GET; NO TX")
+    val nowWall = raw.plusNanos(rxAgeMs!! * 1000000L).plusSeconds(offset)
+    if (nowWall.toLocalDate() != desiredWall.toLocalDate())
+        return blocked("TIME SET cannot modify recorder calendar date; NO TX")
+    val correction = java.time.Duration.between(nowWall, desiredWall).seconds
+    if (correction == 0L || kotlin.math.abs(correction) > 21600L)
+        return blocked("TIME-only change must be nonzero and <= 6 hours, same date; NO TX")
+    val candidate = desiredWall.format(parser)
+    val expectedRaw = desiredWall.minusSeconds(offset).format(parser)
+    return B4811PreparedClock(candidate,
+        "B48.14 TIME-only one-shot: send LOCAL wall=$candidate, predicted post-GET raw=" +
+        "$expectedRaw, observed +05:00; no ACK proven", offset)
+}
+
+/** B48.15: 0x04B8 SET is a combined clock write, even when UI says DATE.
+ * B48.13 sent 2026-11-11 10:26:27 and got UTC-like 05:26:43 after SET:
+ * firmware appears to interpret the payload as local wall clock.
+ * Do NOT send the UTC-like target as-is when preserving physical time.
+ * This corrected DATE candidate is an EXPERIMENT, not hardware verified.
+ */
+private fun b4815PrepareDateWallCandidate(
+    rawGet: String?, rxAgeMs: Long?, physicalScreen: String,
+    desiredWall: LocalDateTime
+): B4811PreparedClock {
+    fun blocked(reason: String) = B4811PreparedClock(null, "DATE BLOCKED: $reason; NO TX", null)
+    val calibration = b4811PrepareCombinedClock(rawGet, rxAgeMs, physicalScreen, desiredWall)
+    if (calibration.rawTarget == null) return blocked(calibration.status)
+    val offset = calibration.offsetSeconds ?: return blocked("physical clock offset not calibrated")
+    if (offset != 18000L) return blocked(
+        if (offset == -25200L) "measured -420 min instead of +300 min (exactly 12h different). " +
+            "Check physical Shogun AM/PM, select PM if screen says PM; no automatic assumption"
+        else "verified pilot supports observed +05:00 physical/raw offset only " +
+            "(measured ${offset / 60} min); recheck physical screen and timezone")
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val raw = runCatching { LocalDateTime.parse(rawGet!!.trim(), fmt) }.getOrNull()
+        ?: return blocked("invalid fresh raw GET")
+    val recorderWall = raw.plusNanos(rxAgeMs!! * 1000000L).plusSeconds(offset)
+    val shift = java.time.temporal.ChronoUnit.DAYS.between(
+        recorderWall.toLocalDate(), desiredWall.toLocalDate())
+    if (shift != -1L && shift != 1L) return blocked("DATE pilot only allows exactly +/- 1 day")
+    if (kotlin.math.abs(java.time.Duration.between(
+            recorderWall.toLocalTime(), desiredWall.toLocalTime()).seconds) > 2L)
+        return blocked("DATE apply must preserve physical recorder HH:mm:ss")
+    val localCandidate = desiredWall.format(fmt)
+    val predictedRaw = desiredWall.minusSeconds(offset).format(fmt)
+    return B4811PreparedClock(localCandidate,
+        "DATE combined payload uses LOCAL wall=$localCandidate; predicted raw GET=$predictedRaw; " +
+            "physical time preserved to within seconds only, ACK unverified", offset)
+}
+
+// A phone-time selection is sampled again at final confirmation, not frozen
+// while the operator types the physical screen and reviews consent.
+private fun b4814SelectedTime(useLivePhoneTime: Boolean, h: Int, m: Int, sec: Int): java.time.LocalTime =
+    if (useLivePhoneTime) java.time.LocalTime.now(java.time.ZoneId.systemDefault())
+    else java.time.LocalTime.of(h, m, sec)
+
+// B48.12: No assumed recorder timezone. Compare a fresh raw GET with the
+// operator-entered PHYSICAL Shogun timestamp. This only infers a session-local
+// offset for preserving the untouched field in DATE-only or TIME-only Apply.
+private fun b4812ObservedRecorderWall(
+    rawGet: String?, ageMs: Long?, physicalScreen: String
+): LocalDateTime? {
+    if (rawGet.isNullOrBlank() || ageMs == null || ageMs !in 0L..60000L) return null
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val raw = runCatching { LocalDateTime.parse(rawGet.trim(), fmt) }.getOrNull() ?: return null
+    val screen = runCatching { LocalDateTime.parse(physicalScreen.trim(), fmt) }.getOrNull() ?: return null
+    val adjustedRaw = raw.plusNanos(ageMs * 1000000L)
+    val measuredOffset = java.time.Duration.between(adjustedRaw, screen).seconds
+    val quarter = Math.round(measuredOffset.toDouble() / 900.0) * 900L
+    if (quarter !in (-12L * 3600L)..(14L * 3600L) ||
+        kotlin.math.abs(measuredOffset - quarter) > 150L) return null
+    return adjustedRaw.plusSeconds(quarter)
+}
+
+// B48.19F: clean Date/Time sheets. Existing combined 0x04B8 sender and GATT
+// serialization are unchanged. The write convention was observed only for
+// recorder-local +05:00; never guess another recorder-selected timezone.
+// This is a GET-derived local reference, NOT a physical-screen observation.
+private fun b4819fRecorderLocal(
+    rawGet: String?, ageMs: Long?, zone: java.time.ZoneId
+): LocalDateTime? {
+    if (rawGet.isNullOrBlank() || ageMs == null || ageMs !in 0L..15000L) return null
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val raw = runCatching { LocalDateTime.parse(rawGet.trim(), fmt) }.getOrNull() ?: return null
+    return raw.toInstant(ZoneOffset.UTC).plusMillis(ageMs)
+        .atZone(zone).toLocalDateTime()
+}
+
+private fun b4819fPrepareDirect(
+    rawGet: String?, ageMs: Long?, zone: java.time.ZoneId,
+    section: String, newDate: java.time.LocalDate, newTime: java.time.LocalTime
+): B4811PreparedClock {
+    fun blocked(reason: String) = B4811PreparedClock(null, reason, null)
+    // +05:00 is a protocol calibration restriction, NOT a hard-coded zone ID.
+    val offset = zone.rules.getOffset(java.time.Instant.now()).totalSeconds.toLong()
+    if (offset != 18000L)
+        return blocked("Direct clock Apply is available only with the recorder-calibrated UTC+05:00 offset. No SET sent")
+    val local = b4819fRecorderLocal(rawGet, ageMs, zone)
+        ?: return blocked("Recorder GET is missing or older than 15 seconds. Refresh and tap Apply")
+    val desired = if (section == "DATE") LocalDateTime.of(newDate, local.toLocalTime())
+        else LocalDateTime.of(local.toLocalDate(), newTime)
+    val delta = java.time.Duration.between(local, desired).seconds
+    if (delta == 0L) return blocked("Recorder already matches the selected $section value")
+    if (section == "DATE") {
+        val days = java.time.temporal.ChronoUnit.DAYS.between(local.toLocalDate(), newDate)
+        if (days !in listOf(-1L, 1L))
+            return blocked("Date changes are currently guarded to exactly one day at a time")
+    } else if (section == "TIME") {
+        if (kotlin.math.abs(delta) > 12L * 3600L)
+            return blocked("Time change exceeds the calibrated 12-hour limit. No SET sent")
+    } else return blocked("Unknown clock field. No SET sent")
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+    return B4811PreparedClock(desired.format(fmt),
+        "One combined clock candidate ready, $section only; untouched field preserved", offset)
+}
+
+// B48.18B: In 12H mode, a physical 08:45 PM must calibrate as 20:45,
+// never as 08:45 AM. An explicit AM/PM selection is required for 01..12.
+// This is a pure UI normalization; it sends no recorder command.
+private fun b4818bCanonicalPhysicalInput(
+    typed: String, formatF2: Int?, meridiem: String
+): String? {
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val physical = runCatching { LocalDateTime.parse(typed.trim(), fmt) }.getOrNull()
+        ?: return null
+    if (formatF2 != 1 || physical.hour !in 1..12) return physical.format(fmt)
+    if (meridiem != "AM" && meridiem != "PM") return null
+    val hh = physical.hour % 12 + if (meridiem == "PM") 12 else 0
+    return physical.withHour(hh).format(fmt)
+}
+
+// B48.18C: Restore the PRE-AM/PM Time pilot physical-input convention.
+// TIME uses an explicit canonical 24H physical timestamp. The Shogun 12H/24H
+// GET changes display notation only; no AM/PM chooser or SET format command.
+// DATE keeps the B48.18B AM/PM normalization byte-for-byte unchanged.
+private fun b4818cTimePhysical24h(typed: String): String? {
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    return runCatching { LocalDateTime.parse(typed.trim(), fmt).format(fmt) }.getOrNull()
+}
+
+// B48.19B: TIME ONLY. A 12H Shogun physical sample such as 03:10 PM
+// must be interpreted as 15:10 before measuring the clock discrepancy.
+// Entering an explicit 24H value such as 15:10 remains valid, even in 12H mode.
+// Date and Time SET serializer/guards are unchanged. This sends no commands.
+private fun b4819bTimePhysicalInput(
+    typed: String, recorderFormatF2: Int?, meridiem: String
+): String? = if (recorderFormatF2 == 1)
+    b4818bCanonicalPhysicalInput(typed, recorderFormatF2, meridiem)
+else b4818cTimePhysical24h(typed)
+
+// B48.19E: TIME-only numeric physical-screen editor. Never inserts text such as
+// "PM" inside the timestamp. All generated samples are canonical 24H and
+// require independent physical Shogun comparison and TWO safety checks.
+// This is PURE UI state computation and sends no recorder commands.
+private fun b4819ePhysicalStep(typed: String, field: String, delta: Int): String? {
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val start = runCatching { LocalDateTime.parse(typed.trim(), fmt) }.getOrNull() ?: return null
+    val next = when (field) {
+        "DATE" -> start.plusDays(delta.toLong())
+        "HOUR" -> start.plusHours(delta.toLong())
+        "MIN" -> start.withMinute((start.minute + (delta % 60) + 60) % 60)
+        "SEC" -> start.withSecond((start.second + (delta % 60) + 60) % 60)
+        "AM" -> start.withHour(start.hour % 12)
+        "PM" -> start.withHour(start.hour % 12 + 12)
+        else -> return null
+    }
+    return next.format(fmt)
+}
+
+// B48.13: A manually sampled physical clock keeps ticking after the operator types it.
+// Advance its wall-clock reference by elapsedRealtime, never by the phone's wall clock.
+// A stale GET is still rejected by b4812ObservedRecorderWall and by the final SET gate.
+private fun b4813PhysicalNow(
+    typed: String, enteredAtMs: Long?, nowMs: Long
+): String? {
+    if (enteredAtMs == null || nowMs < enteredAtMs) return null
+    val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+        .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+    val read = runCatching { LocalDateTime.parse(typed.trim(), fmt) }.getOrNull() ?: return null
+    return read.plusNanos((nowMs - enteredAtMs) * 1000000L).format(fmt)
+}
 
 // B32: Camera-origin timestamp projected into a USER-SELECTED reference zone.
 // This is never a selected-timezone GET. No phone-clock substitute, guessed TX or SET.
@@ -98,6 +466,77 @@ private fun b4762ProjectReferenceClock(
         instant.atZone(java.time.ZoneId.of(referenceZone))
             .format(DateTimeFormatter.ofPattern(pattern, java.util.Locale.US))
     } catch (_: Exception) { null }
+}
+
+// B48.07: The remote 0x84B5 timestamp is UTC-like, not a verified recorder
+// timezone. A phone-local preview is ALWAYS available, but a write needs an
+// independent, fresh, physically matched DateGet. This checks phone/recorder
+// clock agreement and date agreement; neither is a selected-timezone GET.
+// If the phone and recorder deliberately use different zones, SET is locked.
+private data class B4807DateSetGate(
+    val allowed: Boolean,
+    val explanation: String,
+    val clockDeltaSeconds: Long?,
+    val projectedPhoneDate: String?
+)
+private fun b4807DateSetGate(
+    rawGet: String?, rxAgeMs: Long?, physicalRecorderDate: String, targetRecorderDate: String?,
+    physicalRecorderTime: String? = null
+): B4807DateSetGate {
+    fun blocked(s: String, skew: Long? = null, date: String? = null) =
+        B4807DateSetGate(false, s, skew, date)
+    if (rawGet.isNullOrBlank() || rxAgeMs == null || rxAgeMs !in 0L..90000L)
+        return blocked("Refresh Date GET (90s window); NO TX")
+    return try {
+        val parser = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)
+            .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+        val estimatedInstant = LocalDateTime.parse(rawGet.trim(), parser)
+            .toInstant(ZoneOffset.UTC).plusMillis(rxAgeMs)
+        val skew = java.time.Duration.between(estimatedInstant, Instant.now()).seconds
+        val phoneDate = estimatedInstant.atZone(java.time.ZoneId.systemDefault())
+            .toLocalDate()
+        // B48.09: allow ONLY the exact one-day-behind correction use case, not
+        // arbitrary clock mismatches. A physical screen HH:mm:ss observation is
+        // required and must agree with the UTC-like GET converted to phone zone.
+        // This is a guarded experimental date-only hardware pilot, not proof
+        // of recorder-selected timezone or a working firmware DateSet serializer.
+        val normalMatch = kotlin.math.abs(skew) <= 180L
+        val oneDayBehind = skew in 86220L..86580L
+        if (!normalMatch && !oneDayBehind)
+            return blocked("Recorder DateGet differs from phone by ${skew}s; not a safe 1-day correction; NO TX", skew, phoneDate.toString())
+        if (oneDayBehind) {
+            val observed = try {
+                val stamp = physicalRecorderTime?.trim().orEmpty()
+                if (stamp.length == 5)
+                    java.time.LocalTime.parse(stamp, DateTimeFormatter.ofPattern("HH:mm"))
+                else java.time.LocalTime.parse(stamp,
+                    DateTimeFormatter.ofPattern("HH:mm:ss"))
+            } catch (_: Exception) {
+                return blocked("One-day correction: enter Shogun screen time HH:mm:ss; NO TX", skew, phoneDate.toString())
+            }
+            val expected = estimatedInstant.atZone(java.time.ZoneId.systemDefault()).toLocalTime()
+            val seconds = kotlin.math.abs(java.time.Duration.between(expected, observed).seconds)
+            val circularSeconds = minOf(seconds, 86400L - seconds)
+            if (circularSeconds > 180L)
+                return blocked("Shogun screen time differs from DateGet projection by ${circularSeconds}s; NO TX", skew, phoneDate.toString())
+        }
+        val physical = java.time.LocalDate.parse(
+            physicalRecorderDate.trim(), java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
+        if (physical != phoneDate)
+            return blocked("Recorder screen date ${physical} != projected phone-local date $phoneDate; NO TX", skew, phoneDate.toString())
+        val target = targetRecorderDate?.let {
+            java.time.LocalDate.parse(it, java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
+        } ?: return blocked("Choose next/previous day; NO TX", skew, phoneDate.toString())
+        val days = java.time.temporal.ChronoUnit.DAYS.between(physical, target)
+        if (kotlin.math.abs(days) != 1L)
+            return blocked("Target must be exactly +/-1 physical recorder day; NO TX", skew, phoneDate.toString())
+        B4807DateSetGate(true, if (oneDayBehind)
+            "ONE-DAY RECOVERY: screen date/time match raw GET; experimental date-only SET requires all remaining gates"
+            else "Fresh GET and physical date agree within 180s; experimental SET requires all remaining gates",
+            skew, phoneDate.toString())
+    } catch (_: Exception) {
+        blocked("Invalid UTC-like GET / recorder date / target; NO TX")
+    }
 }
 
 // B35: independent, read-only GET-derived editor seed. Never infer live recorder zone.
@@ -277,6 +716,18 @@ private fun b4715TimecodeFields(evidence: String): Map<Int, Long>? {
 }
 private fun b4714TcGetSourceId(evidence: String): Int? =
     b4715TimecodeFields(evidence)?.get(6)?.toInt()
+// B48.35 binary-backed GET mapping: 0x844D TimecodeSourceMsg f4 is
+// drop_frame_changeable; 0x844E TimecodeMsg f5 is drop_frame.
+// Both must come from the same matching selected/counter Source GET cycle.
+private fun b4835DropFrameReadback(sourceRx: String, tcRx: String): Pair<Int, Boolean>? {
+    val source = b4715DecodeWire(sourceRx, "0x844D") ?: return null
+    val tc = b4715TimecodeFields(tcRx) ?: return null
+    val id = source[1]?.toInt() ?: return null
+    if (source.keys != setOf(1, 2, 3, 4) || id !in listOf(0, 1, 2, 4, 5) ||
+        tc[6] != id.toLong() || source[4] !in 0L..1L || tc[5] !in 0L..1L) return null
+    return Pair(tc.getValue(5).toInt(), source[4] == 1L && id in listOf(0, 1))
+}
+
 private fun b4714SourceReadback(selected: String, tc: String): String {
     val id = b4714SelectedId(selected)
     val fromTc = b4714TcGetSourceId(tc)
@@ -496,6 +947,7 @@ private fun b4774DateOnlyTarget(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsS02Panel(
+    connectionStatus: @Composable () -> Unit,
     recorderName: String,
     modelCode: String,
     bleAddress: String,
@@ -507,9 +959,27 @@ fun SettingsS02Panel(
     s05RefreshExistingBootstrap: () -> Boolean,
     s11RequestDateGet: () -> Boolean,
     s12RequestSettingsGet: (Int) -> Boolean,
+    b4837SendOverlaySetOnce: (Int, Int) -> Boolean, // GET-gated one-shot.
+    b481902CoolingApply: suspend (Int, Int) -> Int?,
+    b48191PowerCall: suspend (Int, Int, Int) -> Int?,
+    b4839OverlayTxIdle: () -> Boolean, // read-only PacketLink idle admission; never sends TX
+    b4839RearmOverlayAfterGet: (Int, Long) -> Boolean, // fresh matching recorder GET only; never sends TX
     b4767SendAirGluOffsetPilot: (Int, Int, Int, Int) -> Boolean, // Experimental; one-shot gated TX; no ACK assumption.
+    b48334ReadOffsetStatus: () -> String, // B48.33.2 read-only actual tick buffer admission
+    b4834RearmOffsetAfterReadback: (Int, Int, Int, Long) -> Boolean, // fresh GET only, NO TX
+    b48334CancelPendingOffset: () -> Boolean, // cancels only a not-yet-transmitted request
+    b4824SendSourceSetPilot: (Int, Int, Int, Int, Boolean) -> Boolean, // Separate guarded Timecode Source experiment.
+    b4835SendDropFramePilot: (Int, Int, Int, Int, Int, Int, Int) -> Boolean, // B48.35 f5-only SET; GET proof mandatory.
+    b4836RearmDropFrameAfterReadback: (Int, Int, Long) -> Boolean, // GET-only authorization for next manual edit
+    b4827SendCounterPlusOnePilot: (Int, Int, Int, Int, Int, Int, Int, Boolean) -> Boolean, // B48.27 preserved.
+    b4828SendCounterEditPilot: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Boolean) -> Boolean, // Existing 0x0450 serializer unchanged.
+    b48291RearmCounterAfterReadback: (Int, Int, Int, Int, Int, Int) -> Boolean, // GET proof only; NO TX.
+    b48293RearmForVerifiedNewSource: (Int, Int) -> Boolean, // GET-proven source switch after a mismatched SET; NO TX.
     s61PreviewDateSetNoTx: (String) -> String, // No transport; packet preview only.
     b4771SendDateSetPilot: (String, String) -> Boolean, // One-shot experimental DateSet, post-SET GET required.
+    b4811SendCombinedClockPilot: (String, String) -> Boolean, // B48.11 combined one-shot, not ACK.
+    b4819f2RearmClockAfterReadback: (String, String, Long, Long, Long) -> Boolean,
+    b4817RequestFormatSetOnce: (Int, Int, Int) -> Boolean, // Mac static 0x04B6 candidate; NOT proven Shogun ACK.
     // S11: live snapshot from existing StateFlow, read-only; avoids 500-entry UI history rollover.
     s11ReadLiveGattEvents: () -> List<String>
 ) {
@@ -534,11 +1004,26 @@ fun SettingsS02Panel(
     var tcOffset by remember { mutableIntStateOf(0) }
     var draftDrop by remember { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf<String?>(null) }
+    // B48.19: normal Date/Time UI is two simple editors. Detailed physical
+    // recorder verification is shown only AFTER Apply is tapped (no TX on reveal).
+    var b4819VerificationVisible by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    // B48.19A: a TIME Apply click arms the existing read-only preflight.
+    // No clock SET is sent until the operator explicitly confirms the final dialog.
+    var b4819aTimeApplyArmed by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    // B48.19C: pinned Time bottom-sheet CTA requests the SAME proven preflight.
+    // It cannot invoke the clock sender, reset the one-shot latch or bypass GET.
+    var b4819cTimeContinueRequested by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
     // B47.53: draft-only SET UI. Never queued, never represented as recorder state.
     var b4753FanDraft by remember(bleAddress, linked) { mutableStateOf("Auto") }
     var b4753TurboDraft by remember(bleAddress, linked) { mutableStateOf(false) }
     var b4753DimDraft by remember(bleAddress, linked) { mutableStateOf(false) }
-    var b4753TcSourceDraft by remember(bleAddress, linked) { mutableStateOf("Time of Day") }
+    var b4753TcSourceDraft by remember(bleAddress, linked) { mutableStateOf("Select source") }
     // B38: Never restore a previously matched zone as if it were the recorder's current zone.
     // B37 proved DateGet and DateFormatGet, but NO selected-TimeZone GET. A physical
     // recorder zone change cannot be observed through the current verified commands.
@@ -571,8 +1056,106 @@ fun SettingsS02Panel(
     var b4771MatchGet by remember(bleAddress, linked) { mutableStateOf(false) }
     var b4771PhysicalConfirmed by remember(bleAddress, linked) { mutableStateOf(false) }
     var b4771Result by remember(bleAddress, linked) { mutableStateOf("No DateSet sent in this session") }
+    // B48.06: Settings-ONLY, single operator-triggered DateSet admission window.
+    // A fresh PacketLink READY event is a hint, never authority; the existing
+    // GattClient sender performs its unchanged final transport admission checks.
+    var b4806Nonce by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4806WaitActive by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4806SenderCalled by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4806Target by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<String?>(null) }
+    var b4806Before by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<String?>(null) }
+    var b4806ScreenDate by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("") }
+    var b4806RxAt by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    var b4806StartedAt by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(0L) }
+    var b4806EventsAtConfirm by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(emptyList<String>())
+    }
+    var b4806Status by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("No DateSet READY wait requested")
+    }
+    // B48.04: Date & Time SET editor is display/preview only until official
+    // Mac serializer + recorder application response have been verified.
+    var b4804DraftLocal by remember(bleAddress, linked) { mutableStateOf("") }
+    var b4804WirePreview by remember(bleAddress, linked) { mutableStateOf("") }
+    var b4804PreviewStatus by remember(bleAddress, linked) { mutableStateOf("No SET candidate prepared") }
     // B45.1 physical recorder-clock reference typed by operator, NOT Android time, NOT recorder GET.
     var b451PhysicalClock by remember(bleAddress, linked) { mutableStateOf("") }
+    // B48.08: independent DATE / TIME / 12H-24H draft state. Never substitute
+    // these drafts for recorder GET, and never transmit them without verified SET.
+    var b4808DateDraft by remember(bleAddress, linked) {
+        mutableStateOf(java.time.LocalDate.now(java.time.ZoneId.systemDefault()))
+    }
+    var b4808PhysicalDate by remember(bleAddress, linked) { mutableStateOf("") }
+    // B48.09: physical Shogun screen HH:mm:ss, required only when GET is
+    // exactly 1 day behind the phone. Not a selected-timezone setting.
+    var b4809PhysicalTime by remember(bleAddress, linked) { mutableStateOf("") }
+    var b4808Hour by remember(bleAddress, linked) { mutableIntStateOf(java.time.LocalTime.now().hour) }
+    var b4808Minute by remember(bleAddress, linked) { mutableIntStateOf(java.time.LocalTime.now().minute) }
+    var b4808Second by remember(bleAddress, linked) { mutableIntStateOf(java.time.LocalTime.now().second) }
+    var b4808FormatDraft by remember(bleAddress, linked) { mutableIntStateOf(-1) }
+    var b4808DateStatus by remember(bleAddress, linked) { mutableStateOf("Select a target date; no TX") }
+    var b4808TimeStatus by remember(bleAddress, linked) { mutableStateOf("Time draft only; no TX") }
+    var b4808FormatStatus by remember(bleAddress, linked) { mutableStateOf("Format draft only; no TX") }
+    // B48.17: independent format pilot UI, no date/time clock source mutation.
+    var b4817FormatGetAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    var b4817AwaitingGet by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4817GetRequestedAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    var b4817ConfirmOpen by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4817Attempted by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4817PhysicalMatches by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4817TargetSent by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    var b4817SentAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    var b4817Status by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("Select 12H/24H, then APPLY FORMAT. One attempt per BLE session.") }
+    // B48.11: combined editor; physical time is entered explicitly, never
+    // inferred from the phone. SET one-shot state resets on a new connection.
+    // B48.12: DATE and TIME are separate operator actions inside ONE sheet.
+    // Both use the known combined 0x04B8 candidate and preserve the other field.
+    var b4812ApplySection by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("DATE") }
+    var b4814PhoneLive by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4814ExpectedTimeOffset by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    var b4812DateStatus by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("Not applied") }
+    var b4812TimeStatus by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("Not applied") }
+    var b4811PhysicalScreen by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("") }
+    var b4818bPhysicalMeridiem by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("UNSET")
+    }
+    // TIME-only numeric input flag: the canonical HH always uses 00..23, so no
+    // second 12H conversion is allowed, including when physical HH is 01 AM.
+    var b4819ePhysicalNumeric24h by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    var b4811PhysicalConfirmed by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4811IdleConfirmed by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4811ConfirmOpen by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4811Attempted by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    // Keep Format SET isolated even when a confirmed clock readback releases
+    // the Date/Time UI latch. Cleared only with a fresh BLE identity.
+    var b4819f2ClockEverApplied by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    var b4811Result by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("Not applied. Read recorder, select phone or manual draft")
+    }
+    var b4811TargetSent by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<String?>(null) }
+    var b4811SentAt by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    // B48.20: ONE post-Apply GET per successful clock SET transport delivery.
+    // This busy indicator is UI-only; it never submits or repeats 0x04B8.
+    var b4820ClockApplyBusy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4820ClockApplySection by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("") }
+    var b4820ClockRefreshEpoch by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4820ClockTransportBaseline by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(emptyList<String>())
+    }
+    var b4820TcSourceStatus by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("Refresh both Timecode and Source GET before a Source SET experiment")
+    }
+
+    // B48.13: section-scoped guided GET preflight; GET can expire during editing.
+    // This is UI-only state, not an outstanding recorder SET or automatic retry.
+    var b4813PhysicalEnteredAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+    var b4813PendingSection by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<String?>(null) }
+    var b4813RefreshStartedAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Long?>(null) }
+
     var b452AmPm by remember(bleAddress, linked) { mutableStateOf("") }
     var b451ComparisonRaw by remember(bleAddress, linked) { mutableStateOf<String?>(null) }
     var b451Suggestions by remember(bleAddress, linked) { mutableStateOf(emptyList<B451ZoneCandidate>()) }
@@ -884,6 +1467,34 @@ fun SettingsS02Panel(
     }
     // B17: only recorder typed RX; no manual zone, UTC-derived clock, or simulated timezone.
     val b16Format = SettingsB16ClockEvidence.enums(b15Readbacks["dateFormatRaw"])
+    // Log only typed format GETs, not a generic DateTime refresh timestamp.
+    // A refresh removes the old readback, then a new 0x84B7 populates it.
+    LaunchedEffect(b15Readbacks["dateFormatRaw"], bleAddress, linked, s05LiveGattAddress) {
+        if (SettingsB16ClockEvidence.enums(b15Readbacks["dateFormatRaw"]) != null && linked)
+            b4817FormatGetAtMs = android.os.SystemClock.elapsedRealtime()
+    }
+    LaunchedEffect(b4817AwaitingGet, b4817FormatGetAtMs, b16Format?.first,
+        b16Format?.second, linked, s05AddressMatch) {
+        val after = b4817FormatGetAtMs ?: return@LaunchedEffect
+        val began = b4817GetRequestedAtMs ?: return@LaunchedEffect
+        if (!b4817AwaitingGet || after < began) return@LaunchedEffect
+        b4817AwaitingGet = false
+        val ok = linked && s05AddressMatch && b16Format?.first in 0..2 &&
+            b16Format?.second in 0..1 && b4808FormatDraft in 0..1 &&
+            b4808FormatDraft != b16Format?.second &&
+            b4817PhysicalMatches && b4811IdleConfirmed &&
+            !b4817Attempted && !b4811Attempted && !b4819f2ClockEverApplied
+        if (ok) {
+            b4817ConfirmOpen = true
+            b4817Status = "Fresh FORMAT GET. Review and confirm one attempt."
+            android.util.Log.i("AtomRemoteB4817",
+                "FORMAT_PREFLIGHT_OK f1=${b16Format?.first} oldF2=${b16Format?.second} " +
+                    "target=$b4808FormatDraft noTX=true")
+        } else {
+            b4817Status = "Fresh GET arrived, but consent/target/session preflight failed. NO TX"
+            android.util.Log.w("AtomRemoteB4817", "FORMAT_PREFLIGHT_BLOCKED noTX=true")
+        }
+    }
     // B32: no selected-zone readback exists; this value must ALWAYS be labelled preview.
     val b32TimePreview = b32ReferenceTime(b15Readbacks["dateTime"], b31CandidateId, b16Format?.second)
     // Manual projection may only be shown as a diagnostic comparison, never the recorder's time.
@@ -1299,6 +1910,24 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
         }
         b35Prepared = null
     }
+    LaunchedEffect(sheetKey, bleAddress, linked) {
+        if (sheetKey == "b4801datetime") {
+            b4804DraftLocal = java.time.LocalDateTime.now(java.time.ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US))
+            b4804WirePreview = ""
+            b4804PreviewStatus = "No TX: draft editor ready"
+        }
+    }
+    // B48.18C: Leaving TIME cancels an orphaned UI-only GET preflight.
+    // The recorder SET one-shot latch is NEVER reset by this UI lifecycle.
+    LaunchedEffect(sheetKey) {
+        if (sheetKey != "b4818time" && b4813PendingSection == "TIME") {
+            b4813PendingSection = null
+            b4813RefreshStartedAtMs = null
+            b4812TimeStatus = "TIME preflight cancelled when sheet closed; no SET sent"
+            android.util.Log.i("AtomRemoteB4818C", "TIME_PENDING_CANCEL_SHEET_CLOSE noSET=true")
+        }
+    }
     // B40: opening the Time editor explicitly refreshes the two proven clock
     // getters, independent of old cached values. This is ONE bounded batch.
     LaunchedEffect(sheetKey, bleAddress, linked, s05AddressMatch) {
@@ -1371,11 +2000,13 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
     // Strictly presentation only: S05-S11 GET evidence pathway remains unchanged;
     // drafts are LOCAL and all unsupported recorder setters stay disabled.
     var settingsTab by remember { mutableStateOf("date") }
-    // B47.62.1 compile-only: observe tab after the local tab state is declared.
-    LaunchedEffect(settingsTab, bleAddress, linked, s05AddressMatch) {
-        while (settingsTab == "date" && linked && s05AddressMatch) {
+    // B48.19F.1: operator requested NO recurring Date/Time refresh.
+    // Capture a stable GET-display anchor only when the recorder delivers new DateGet.
+    // The direct Apply's freshness guard still reads SystemClock.elapsedRealtime()
+    // at click-time; do not use this display snapshot for SET eligibility.
+    LaunchedEffect(settingsTab, bleAddress, linked, s05AddressMatch, b453LastDateRxMs) {
+        if (settingsTab == "date") {
             b4762ClockTickMs = android.os.SystemClock.elapsedRealtime()
-            kotlinx.coroutines.delay(1000L) // display-only; no transport calls
         }
     }
     val settingsTabs = listOf(
@@ -1384,6 +2015,128 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
         "timecode" to "Timecode",
         "general" to "General"
     )
+    // B48.37: recorder-backed Overlay candidate. No optimistic state on SET.
+    var b4837OverlayValue by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Int?>(null) }
+    var b4837OverlayDraft by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4837OverlayDirty by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4837OverlayBusy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4837OverlayStatus by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("Open General for recorder GET") }
+    var b4837RefreshNonce by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4837ApplyNonce by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4837SetAttempted by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    // B48195: General entry and header refresh share one read-only sequence.
+    val b48195Cooling = remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Int?>(null) }
+    val b48195Turbo = remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Int?>(null) }
+    val b48195Dim = remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf<Int?>(null) }
+    val b48195CoolingBusy = remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    val b48195TurboBusy = remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    val b48195DimBusy = remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b48195GeneralBusy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    val b48195Ready by androidx.compose.runtime.rememberUpdatedState(
+        settingsTab == "general" && linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning
+    )
+    val b48195Request by androidx.compose.runtime.rememberUpdatedState(s12RequestSettingsGet)
+    val b48195Events by androidx.compose.runtime.rememberUpdatedState(s11ReadLiveGattEvents)
+    val b48195Execute by androidx.compose.runtime.rememberUpdatedState(b48191PowerCall)
+    val b48195VerifiedUnit = linked && bleAddress.equals("00:80:E1:26:7D:2C", ignoreCase = true)
+    LaunchedEffect(settingsTab, bleAddress, s05LiveGattAddress, linked, s05AddressMatch, s10GetEnabled, b4837RefreshNonce) {
+        if (settingsTab != "general" || !linked || !s05AddressMatch || !s10GetEnabled) return@LaunchedEffect
+        if (b4837OverlayBusy || b48195CoolingBusy.value || b48195TurboBusy.value || b48195DimBusy.value) return@LaunchedEffect
+        b48195GeneralBusy = true
+        b48195Cooling.value = null
+        b48195Turbo.value = null
+        b48195Dim.value = null
+        b4837OverlayValue = null
+        try {
+            // Allow an existing settings collector to finish. No duplicate queued request.
+            for (i in 1..50) {
+                if (b48195Ready) break
+                kotlinx.coroutines.delay(100L)
+            }
+            if (!b48195Ready) return@LaunchedEffect
+            android.util.Log.i("AtomRemoteB48195", "GENERAL_GET_START noSET=true")
+            val coolingResult = b48195ReadCooling({ b48195Ready }, { b48195Request(0x04C9) }, { b48195Events() })
+            android.util.Log.i("AtomRemoteB48195", "COOLING value=$coolingResult")
+            if (!b48195Ready) return@LaunchedEffect
+            var turboResult: Int? = null
+            var dimResult: Int? = null
+            if (b48195VerifiedUnit) {
+                turboResult = b48195Execute(0, 1, 0)
+                android.util.Log.i("AtomRemoteB48195", "TURBO value=$turboResult")
+                if (!b48195Ready) return@LaunchedEffect
+                dimResult = b48195Execute(1, 1, 0)
+                android.util.Log.i("AtomRemoteB48195", "DIM value=$dimResult")
+            }
+            if (!b48195Ready) return@LaunchedEffect
+            b4837OverlayBusy = true
+            try {
+                val rx = b4837FetchOverlay({ b48195Ready && b48195Request(0x02C3) }, { b48195Events() })
+                if (!b48195Ready) return@LaunchedEffect
+                androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                    b48195Cooling.value = coolingResult
+                    b48195Turbo.value = turboResult
+                    b48195Dim.value = dimResult
+                    b4837OverlayStatus = rx.status
+                    b4837OverlayValue = rx.state
+                    if (rx.state != null && !b4837OverlayDirty) b4837OverlayDraft = rx.state
+                }
+                android.util.Log.i("AtomRemoteB48195", "GENERAL_ATOMIC_DISPLAY_COMMIT noSET=true")
+            } finally { b4837OverlayBusy = false }
+            android.util.Log.i("AtomRemoteB48195", "GENERAL_GET_DONE cooling=${b48195Cooling.value} turbo=${b48195Turbo.value} dim=${b48195Dim.value} overlay=$b4837OverlayValue noSET=true")
+        } finally { b48195GeneralBusy = false }
+    }
+    LaunchedEffect(b4837ApplyNonce) {
+        if (b4837ApplyNonce < 1 || b48195GeneralBusy || b4837OverlayBusy || b4837SetAttempted ||
+            !linked || !s05AddressMatch || !s10GetEnabled || settingsTab != "general") return@LaunchedEffect
+        b4837OverlayBusy = true
+        val target = b4837OverlayDraft
+        try {
+            b4837OverlayStatus = "Fresh Overlay GET preflight"
+            val before = b4837FetchOverlay({ s12RequestSettingsGet(0x02C3) }, s11ReadLiveGattEvents)
+            b4837OverlayValue = before.state
+            if (before.state == null || target !in 0..1 || target == before.state) {
+                b4837OverlayStatus = "No SET: ${before.status}; target=${if (target == 1) "ON" else "OFF"}"
+                b4837OverlayDirty = false
+                if (before.state != null) b4837OverlayDraft = before.state
+                return@LaunchedEffect
+            }
+            // GET RX is observed before the PacketLink ATT transaction is
+            // necessarily released. Never call SET in that same busy instant.
+            b4837OverlayStatus = "Waiting for PacketLink idle after fresh GET (no SET sent)"
+            val idle = b4839WaitForOverlaySetAdmission(b4839OverlayTxIdle)
+            android.util.Log.i("AtomRemoteB4839", "OVERLAY_ADMISSION_RESULT idle=$idle target=$target before=${before.state} waitBoundMs=5000")
+            if (!idle || !linked || !s05AddressMatch || !s10GetEnabled || settingsTab != "general") {
+                b4837OverlayStatus = "No SET: PacketLink not ready after bounded wait. Try Apply again when idle"
+                android.util.Log.i("AtomRemoteB4839", "OVERLAY_NO_TX reason=idle_timeout_or_disconnected target=$target")
+                return@LaunchedEffect
+            }
+            // Exactly ONE GATT setter call per operator Apply. False never
+            // triggers another automatic call or a blind write retry.
+            val queued = b4837SendOverlaySetOnce(target, before.state)
+            android.util.Log.i("AtomRemoteB4839", "OVERLAY_SET_ATTEMPT cmd=0x02C2 before=${before.state} target=$target queued=$queued oneShot=true")
+            if (!queued) {
+                b4837OverlayStatus = "No confirmed TX admission. No automatic retry; use Refresh before another Apply"
+                return@LaunchedEffect
+            }
+            b4837SetAttempted = true // locked until fresh target-matching recorder RX
+            b4837OverlayStatus = "SET queued. Awaiting fresh recorder GET"
+            kotlinx.coroutines.delay(700L)
+            val after = b4837FetchOverlay({ s12RequestSettingsGet(0x02C3) }, s11ReadLiveGattEvents)
+            b4837OverlayValue = after.state
+            b4837OverlayDirty = false
+            if (after.state != null) b4837OverlayDraft = after.state
+            val matched = after.state == target && after.readAtMs != null
+            val rearmed = if (matched) b4839RearmOverlayAfterGet(target, after.readAtMs!!) else false
+            if (rearmed) b4837SetAttempted = false
+            b4837OverlayStatus = when {
+                matched && rearmed -> "Fresh GET matched ${if (target == 1) "ON" else "OFF"}. Next manual Apply unlocked; verify physical recorder"
+                matched -> "GET matched but next SET remains locked; reconnect before further writes"
+                else -> "SET result uncertain or mismatch. ${after.status}. No automatic retry"
+            }
+            android.util.Log.i("AtomRemoteB4839", "OVERLAY_POST_GET target=$target read=${after.state} matched=$matched rearmed=$rearmed ack=UNVERIFIED")
+        } finally { b4837OverlayBusy = false }
+    }
+
     // B47.24 Info: scoped one-at-a-time GET, one automatic no-RX retry,
     // and five raw typed DeviceInfo fields. Never conflate pairing BCID with device ID.
     val b4723InfoRefreshRequests = remember(bleAddress, linked, s05LiveGattAddress) {
@@ -1495,6 +2248,147 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
         kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     }
     var b4719Busy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+
+    // B48.24: test-only SourceSet stage. No production Source Apply or SET retry.
+    var b4824SourceFreshAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(0L) }
+    var b4824PilotAttempted by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4824PilotBusy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4824PilotTarget by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    var b4824PilotBefore by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    // B48.26: intent timestamp, for manually verified post-timeout recovery ONLY.
+    var b4826SourceIntentAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(0L) }
+    var b4824PilotEpoch by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4824PilotEventBaseline by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(emptyList<String>())
+    }
+    var b4824PilotStatus by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("Choose a source: tap once to apply; fresh GET verifies result")
+    }
+    // B48.27: single deliberate Record Run counter pilot, never auto SET.
+    var b4827Confirm by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4827Attempted by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4827Busy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4827Epoch by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4827Before by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(emptyMap<Int, Long>()) }
+    var b4827EventBaseline by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(emptyList<String>()) }
+    var b4827Status by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("Record Run only: +1 second experimental SET locked until confirmed")
+    }
+    // B48.28: Record Run one-field +/- draft hardware pilot.
+    var b4828DraftBaseline by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(emptyMap<Int, Long>()) }
+    var b4828Confirm by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4828Attempted by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4828Busy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b4828Epoch by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b4828Expected by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(emptyMap<Int, Long>()) }
+    var b4828EventBaseline by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(emptyList<String>()) }
+    var b4828Status by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf("Load Record Run counter, edit ONE HH/MIN/SEC step, then Verify GET & Apply")
+    }
+    // B48.35.2: keep the one-shot BLE-owner latch across Drop Frame sheet close/open.
+    // All other Drop Frame draft/effect/UI state is in an isolated child composable.
+    var b4835DropAttempted by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    // B48.28.1: preflight freshness is acquired AFTER operator taps Apply.
+    // This avoids the former 12-second UI-expiry trap, without allowing stale SET.
+    var b48281PreflightBusy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b48281PreflightEpoch by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    var b48281PreflightBefore by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(emptyMap<Int, Long>())
+    }
+    var b48281PreflightTarget by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(emptyMap<Int, Long>())
+    }
+    // B48.29: source-aware counter editor pilot, no extra BLE command path.
+    // This is deliberate operator consent for an unverified mode, NOT a proof
+    // that externally driven timecode can be overridden by a SET.
+    var b4829DraftSourceId by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    var b4829PreflightSourceId by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    var b4829ExternalConsent by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    // B48.29.1: successful GET reopens the one-shot latch on SAME connection.
+    // Unverified clock modes wait for explicit physical inspection first.
+    var b48291PhysicalPending by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b48291PhysicalExpected by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(emptyMap<Int, Long>()) }
+    var b48291PhysicalFreshAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(0L) }
+    // B48.29.3: a failed external-mode SET must not globally disable working
+    // Record Run. Recovery is an explicit GET-only action on a DIFFERENT source.
+    // Never re-arm the failed source, never auto-retry an ambiguous write.
+    var b48293MismatchSourceId by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    var b48293RecoveryBusy by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b48293RecoveryEpoch by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(0) }
+    // B48.30: opening the Counter/Source sheet starts a read-only grouped GET.
+    // An editable draft seeds from that completed fresh GET exactly once; future
+    // GETs never overwrite operator edits. This state is keyed to the BLE owner.
+    var b4830CounterSeedPending by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    var b4830CounterSeedSinceMs by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(0L)
+    }
+    LaunchedEffect(activeSheet, settingsTab, linked, s05AddressMatch, s10GetEnabled,
+        bleAddress, s05LiveGattAddress) {
+        if (settingsTab == "timecode" && linked && s05AddressMatch && s10GetEnabled &&
+            activeSheet in listOf("b4819counter", "b4819source", "b4819offset")) {
+            if (activeSheet == "b4819counter") {
+                b4828DraftBaseline = emptyMap()
+                b4829DraftSourceId = -1
+                b4829ExternalConsent = false
+                b4830CounterSeedSinceMs = android.os.SystemClock.elapsedRealtime()
+                b4830CounterSeedPending = true
+            }
+            val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+            android.util.Log.i("AtomRemoteB4830", "SHEET_OPEN_FRESH_GET " +
+                "sheet=$activeSheet requested=$requested noTX=true")
+            if (!requested && activeSheet == "b4819counter") {
+                b4830CounterSeedPending = false
+            }
+        } else if (activeSheet != "b4819counter") {
+            b4830CounterSeedPending = false
+        }
+    }
+    LaunchedEffect(b4824SourceFreshAtMs, b4719Busy, activeSheet,
+        bleAddress, linked, s05LiveGattAddress) {
+        if (!b4830CounterSeedPending || activeSheet != "b4819counter" ||
+            b4824SourceFreshAtMs <= b4830CounterSeedSinceMs || b4719Busy ||
+            b4828Busy || b48281PreflightBusy || !linked || !s05AddressMatch) return@LaunchedEffect
+        val source = b4714SelectedId(b44SourceEvidence)
+        val counterSource = b4714TcGetSourceId(b4711LiveEvidence)
+        val fields = b4715TimecodeFields(b4711LiveEvidence)
+        b4830CounterSeedPending = false
+        if (source in listOf(0, 1) && source == counterSource && fields != null &&
+            (1..6).all { fields.containsKey(it) } && fields[6] == source?.toLong() &&
+            fields[1] in 0L..23L && fields[2] in 0L..59L && fields[3] in 0L..59L &&
+            fields[4] in 0L..59L && fields[5] in 0L..1L) {
+            tcHour = fields.getValue(1).toInt()
+            tcMinute = fields.getValue(2).toInt()
+            tcSecond = fields.getValue(3).toInt()
+            tcFrame = fields.getValue(4).toInt()
+            b4828DraftBaseline = fields.toMap()
+            b4829DraftSourceId = source ?: -1
+            android.util.Log.i("AtomRemoteB4830", "COUNTER_AUTO_LOADED_FROM_GET " +
+                "source=$source hh=$tcHour mm=$tcMinute ss=$tcSecond noTX=true")
+        }
+    }
+    // B48.24.2: initial draft follows the ACTUAL fresh, matching recorder GET.
+    // Once the operator edits a choice, never overwrite their draft on a GET.
+    var b48242SourceDraftEdited by remember(bleAddress, linked, s05LiveGattAddress) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(activeSheet, b4824SourceFreshAtMs, bleAddress, linked, s05LiveGattAddress) {
+        if (activeSheet != "b4819source") {
+            b48242SourceDraftEdited = false
+        } else if (!b48242SourceDraftEdited && linked && s05AddressMatch &&
+            b4824SourceFreshAtMs > 0L &&
+            android.os.SystemClock.elapsedRealtime() - b4824SourceFreshAtMs in 0L..30000L) {
+            val sourceId = b4714SelectedId(b44SourceEvidence)
+            val counterId = b4714TcGetSourceId(b4711LiveEvidence)
+            if (sourceId != null && sourceId == counterId && sourceId in listOf(0, 1, 2, 4, 5)) {
+                b4753TcSourceDraft = b4714SourceName(sourceId)
+                android.util.Log.i("AtomRemoteB4824", "SOURCE_DRAFT_SEEDED_FROM_GET id=$sourceId noTX=true")
+            }
+        }
+    }
     var b4719Status by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf("GET pending") }
     // B47.67: only a *complete* fresh triple GET arms an experimental offset test.
     var b4767TripleGetAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(0L) }
@@ -1509,6 +2403,11 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
     var b4768SentAtMs by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(0L) }
     var b4768PostGetMatched by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
     var b4768PhysicalConfirmed by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    // B48.32: first independent AirGlu Offset hardware proof is one user-confirmed
+    // SET per connected GATT identity; a mismatch never triggers an automatic retry.
+    var b4832OffsetPilotUsed by remember(bleAddress, linked, s05LiveGattAddress) { mutableStateOf(false) }
+    var b48334OffsetAwaitTarget by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
+    var b48334OffsetAwaitBefore by remember(bleAddress, linked, s05LiveGattAddress) { mutableIntStateOf(-1) }
     var b4767Result by remember(bleAddress, linked, s05LiveGattAddress) {
         mutableStateOf("AirGlu Offset: read recorder, choose 0..20, then one confirmed SET + fresh GET")
     }
@@ -1628,7 +2527,19 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                 android.util.Log.i("AtomRemoteB4721", "GET_ALL_START reason=$reason singleFlight=true source=0x044D tc=0x044F offset=0x0451 noSET=true")
                 val first = takeTcSample("")
                 b4719Status = "Reading selected source 0x044D"
-                val (source, _) = read(0x044D, 0x844D, "SelectedSource")
+                var (source, _) = read(0x044D, 0x844D, "SelectedSource")
+                // B48.38: recorded initial entry had two REJECTED (no-TX) Source
+                // admissions, but TC later succeeded. One extra bounded GET-only
+                // read after queue settlement prevents Source and Drop Frame from
+                // requiring a manual Refresh. Never retries a SET or cancels GET.
+                if (reason == "entry" && b4714SelectedId(source ?: "") == null &&
+                    settingsTab == "timecode" && linked && s05AddressMatch && s10GetEnabled) {
+                    android.util.Log.i("AtomRemoteB4838", "ENTRY_SOURCE_GET_RECONCILE_START noSET=true")
+                    kotlinx.coroutines.delay(1100L)
+                    val (newSource, _) = read(0x044D, 0x844D, "SelectedSourceEntryRetry")
+                    if (newSource != null && b4714SelectedId(newSource) != null) source = newSource
+                    android.util.Log.i("AtomRemoteB4838", "ENTRY_SOURCE_GET_RECONCILE_END found=${b4714SelectedId(source ?: "") != null} noSET=true")
+                }
                 b44SourceEvidence = if (source != null && b4714SelectedId(source) != null) source else "No correlated 0x844D GET"
                 b4719Status = "Reading recorder Offset 0x0451"
                 val (offset, _) = read(0x0451, 0x844F, "Offset")
@@ -1665,6 +2576,10 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                     b4769DraftOffset = b4767Offset!!.toInt()
                     b4769DraftInitialized = true
                 }
+                // B48.24: source pilot freshness only from a new, matching typed
+                // 0x844D + 0x844E grouped GET, not from cached UI or a periodic tick.
+                b4824SourceFreshAtMs = if (selectedId in listOf(0, 1, 2, 4, 5) &&
+                    selectedId == tcId) android.os.SystemClock.elapsedRealtime() else 0L
                 val complete = tcId != null && selectedId != null && offset != null
                 // A newer complete triple GET can support readback, but no explicit ACK is inferred.
                 if (b4768PendingTarget in 0..20 && b4768SentAtMs > 0L &&
@@ -1680,6 +2595,14 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                     if (b4768PostGetMatched) {
                         b4769DraftOffset = expected
                         b4769DraftDirty = false
+                        val rearmed = b4834RearmOffsetAfterReadback(
+                            expected, selectedId!!, tcId!!, b4767TripleGetAtMs)
+                        b4832OffsetPilotUsed = !rearmed
+                        b4785UiStatus = if (rearmed)
+                            "Offset $expected verified. Ready for next Apply."
+                        else "Offset GET matched, transport gate not rearmed; review logs."
+                        android.util.Log.i("AtomRemoteB4834", "OFFSET_UI_REARM " +
+                            "value=$expected granted=$rearmed noTX=true")
                     }
                     b4768PendingTarget = -1
                     b4768SentAtMs = 0L
@@ -1707,7 +2630,7 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                 if (manual) {
                     android.util.Log.i("AtomRemoteB4721", "MANUAL_REFRESH_DEQUEUED singleFlight=true")
                     getAllOnce("manual")
-                } else if (!b12BatchRunning && !b42PilotBusy && !b44PilotBusy && !b4711Busy) {
+                } else if (!b4824PilotBusy && !b12BatchRunning && !b42PilotBusy && !b44PilotBusy && !b4711Busy) {
                     b4719Busy = true
                     try {
                         val previous = b4711LiveEvidence
@@ -1725,11 +2648,587 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
             }
         } finally { b4719Busy = false }
     }
+
+    // B48.25: Source bottom sheet initializes from a fresh dual GET, not a
+    // hard-coded Time of Day or a stale source string. One GET on entry if stale.
+    LaunchedEffect(activeSheet, bleAddress, linked, s05LiveGattAddress) {
+        if (activeSheet == "b4819source" && linked && s05AddressMatch && s10GetEnabled &&
+            !b4824PilotBusy && (b4824SourceFreshAtMs == 0L ||
+                android.os.SystemClock.elapsedRealtime() - b4824SourceFreshAtMs !in 0L..30000L)) {
+            android.util.Log.i("AtomRemoteB4825", "SOURCE_SHEET_GET_ON_OPEN noSET=true")
+            b4721RefreshRequests.trySend(Unit)
+        }
+    }
+
+    // B48.24: One read-only post-SET GET after actual transport delivery.
+    // An admitted buffer alone is NOT a recorder ACK; no automatic second SET.
+    LaunchedEffect(b4824PilotEpoch, bleAddress, linked, s05LiveGattAddress) {
+        if (b4824PilotEpoch == 0 || !b4824PilotBusy) return@LaunchedEffect
+        var previous = b4824PilotEventBaseline
+        var delivered = false
+        var cancellation: String? = null
+        for (step in 1..60) { // 15s bounded wait; only observes events, no commands sent here
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+            val events = s11ReadLiveGattEvents()
+            val delta = b02EventDelta(previous, events)
+            previous = events
+            if (delta.any { it.contains("TRANSPORT DELIVERED label=B4824.TimecodeSourceSetPilot") }) {
+                delivered = true
+                break
+            }
+            val cancelEvent = delta.firstOrNull { it.contains("B48242 SOURCE_SET_RESERVATION_CANCEL") }
+            val rejectedEvent = delta.firstOrNull { it.contains("B48242 SOURCE_SET_BUFFER_RESULT queued=false") }
+            if (cancelEvent != null || rejectedEvent != null) {
+                cancellation = cancelEvent ?: rejectedEvent
+                break
+            }
+        }
+        if (!delivered) {
+            // B48.26: a lost TRANSPORT DELIVERED event is not proof of a failed SET.
+            // On AirGlu SYNC (ID 5), B48.25 showed queued=true, event missing,
+            // then 0x844D and 0x844E both read source 5. Run ONE GET-only check.
+            // An explicit cancellation is different: it cannot be treated as TX.
+            if (cancellation == null && linked && s05AddressMatch) {
+                val checkStarted = android.os.SystemClock.elapsedRealtime()
+                b4824PilotStatus = "Delivery event not observed. Checking recorder with fresh GET (no second SET)..."
+                val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+                android.util.Log.i("AtomRemoteB4826", "SOURCE_AMBIGUOUS_TX_RECONCILE_GET " +
+                    "requested=$requested target=$b4824PilotTarget noSET=true")
+                if (requested) {
+                    var fresh = false
+                    for (step in 1..120) {
+                        kotlinx.coroutines.delay(250L)
+                        if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+                        if (b4824SourceFreshAtMs > checkStarted && !b4719Busy) { fresh = true; break }
+                    }
+                    val source = b4714SelectedId(b44SourceEvidence)
+                    val counterSource = b4714TcGetSourceId(b4711LiveEvidence)
+                    if (fresh && source == b4824PilotTarget && counterSource == b4824PilotTarget) {
+                        b4824PilotAttempted = false
+                        b48242SourceDraftEdited = false
+                        b4753TcSourceDraft = b4714SourceName(source!!)
+                        b4824PilotStatus = "Fresh Source + Timecode GET MATCH ($source). Next source selectable. TX delivery event missing; firmware ACK not proven."
+                        android.util.Log.i("AtomRemoteB4826", "SOURCE_RECOVERED_BY_DUAL_GET " +
+                            "source=$source counter=$counterSource afterIntent=true nextTapEnabled=true " +
+                            "firmwareAck=UNVERIFIED noSecondSET=true")
+                    } else {
+                        b4824PilotStatus = "No verified GET match after missing delivery event. Tap VERIFY SOURCE; no automatic SET retry."
+                        android.util.Log.w("AtomRemoteB4826", "SOURCE_RECOVERY_PENDING " +
+                            "fresh=$fresh source=$source counter=$counterSource target=$b4824PilotTarget noSET=true")
+                    }
+                } else {
+                    b4824PilotStatus = "GET busy after uncertain delivery. Tap VERIFY SOURCE when idle; no second SET."
+                }
+            } else {
+                b4824PilotStatus = if (cancellation != null)
+                    "Source reservation cancelled. SET not confirmed; use fresh GET to inspect recorder."
+                    else "Recorder disconnected or source changed during SET. Verify after reconnect."
+            }
+            b4824PilotBusy = false
+            android.util.Log.w("AtomRemoteB4824", "SOURCE_POST_SET_BLOCKED " +
+                "delivery=false reconciled=${!b4824PilotAttempted} noAutoSet=true")
+            return@LaunchedEffect
+        }
+        if (!linked || !s05AddressMatch || settingsTab != "timecode") {
+            b4824PilotStatus = "Disconnected after delivery; no verified readback"
+            b4824PilotBusy = false
+            return@LaunchedEffect
+        }
+        // Existing single-flight Timecode GET worker owns all GET commands.
+        // Request exactly one grouped GET; no repeated GET timer for this pilot.
+        val requestAt = android.os.SystemClock.elapsedRealtime()
+        b4824PilotStatus = "Transport delivered (not ACK). Reading Source + Timecode GET..."
+        val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+        android.util.Log.i("AtomRemoteB4824", "SOURCE_AUTO_GET_ONCE accepted=$requested " +
+            "target=$b4824PilotTarget before=$b4824PilotBefore noAutoSet=true")
+        if (!requested) {
+            b4824PilotStatus = "GET request rejected. No readback confirmation"
+            b4824PilotBusy = false
+            return@LaunchedEffect
+        }
+        var rxArrived = false
+        for (step in 1..120) { // max 30s for existing triple-GET worker
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+            if (b4824SourceFreshAtMs > requestAt && !b4719Busy) { rxArrived = true; break }
+        }
+        val sourceId = b4714SelectedId(b44SourceEvidence)
+        val counterId = b4714TcGetSourceId(b4711LiveEvidence)
+        val match = rxArrived && sourceId == b4824PilotTarget && counterId == b4824PilotTarget
+        b4824PilotStatus = when {
+            match -> "Recorder GET MATCH: ID $sourceId. Physical Shogun check still required; firmware ACK unverified."
+            rxArrived -> "POST-SET GET MISMATCH: Source=$sourceId Counter=$counterId target=$b4824PilotTarget. No automatic retry."
+            else -> "No matching fresh Source+Timecode GET after delivery. No success; no automatic retry."
+        }
+        android.util.Log.i("AtomRemoteB4824", "SOURCE_POST_GET_RESULT " +
+            "target=$b4824PilotTarget before=$b4824PilotBefore source=$sourceId " +
+            "counter=$counterId fresh=$rxArrived matched=$match " +
+            "ack=UNVERIFIED physical=OPERATOR_REQUIRED noAutoRetry=true")
+        if (match) {
+            // Only fresh Source+Timecode GET matching the requested target unlocks
+            // the next deliberate tap. No ACK is inferred from PacketLink admission.
+            b4824PilotAttempted = false
+            b4753TcSourceDraft = b4714SourceName(sourceId!!)
+            b48242SourceDraftEdited = false
+            android.util.Log.i("AtomRemoteB4825", "SOURCE_SELECT_REARM_BY_GET " +
+                "target=$sourceId counter=$counterId fresh=true nextTapEnabled=true " +
+                "firmwareAck=UNVERIFIED")
+        } else {
+            // Fail-closed: after any timeout/mismatch, do not permit another SET
+            // by merely tapping another option. No automatic retry/rearm.
+            b4753TcSourceDraft = if (sourceId in listOf(0,1,2,4,5) && sourceId == counterId)
+                b4714SourceName(sourceId!!) else "Select source"
+            b48242SourceDraftEdited = false
+        }
+        b4824PilotBusy = false
+    }
+
+    // B48.27: read-only post-SET verification from fresh grouped GETs.
+    // Delivery means transport complete, never a firmware ACK.
+    LaunchedEffect(b4827Epoch, bleAddress, linked, s05LiveGattAddress) {
+        if (b4827Epoch < 1 || !b4827Busy) return@LaunchedEffect
+        val before = b4827Before
+        val baseline = b4827EventBaseline
+        var delivered = false
+        var cancelled = false
+        for (tick in 1..60) {
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+            val delta = b02EventDelta(baseline, s11ReadLiveGattEvents())
+            if (delta.any { it.contains("TRANSPORT DELIVERED label=B4827.TimecodeCounterSetPilot") }) {
+                delivered = true; break
+            }
+            if (delta.any { it.contains("COUNTER_SET_RESERVATION_CANCEL") }) {
+                cancelled = true; break
+            }
+        }
+        if (!delivered) {
+            b4827Status = if (cancelled) "Counter reservation expired. NO TX; reconnect before another test."
+                else "Counter delivery not confirmed. Recorder state UNKNOWN. Refresh GET and inspect physically."
+            b4827Busy = false
+            android.util.Log.w("AtomRemoteB4827", "COUNTER_POST_SET_UNCERTAIN " +
+                "delivered=false cancelled=$cancelled noAutoRetry=true noAutoRestore=true")
+            return@LaunchedEffect
+        }
+        val started = android.os.SystemClock.elapsedRealtime()
+        b4827Status = "Transport delivered, firmware ACK unverified. Reading fresh Timecode + Source GET..."
+        val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+        android.util.Log.i("AtomRemoteB4827", "COUNTER_POST_GET_REQUEST requested=$requested " +
+            "oneShot=true noSecondSET=true")
+        if (!requested) {
+            b4827Status = "GET actor unavailable. Refresh manually; no automatic SET retry."
+            b4827Busy = false
+            return@LaunchedEffect
+        }
+        var fresh = false
+        for (step in 1..120) {
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+            if (b4824SourceFreshAtMs > started && !b4719Busy) { fresh = true; break }
+        }
+        val tc = b4715TimecodeFields(b4711LiveEvidence)
+        val source = b4714SelectedId(b44SourceEvidence)
+        val prior = listOf(1,2,4,5,6).all { tc?.get(it) == before[it] }
+        val second = tc?.get(3)
+        val targetSecond = (before[3] ?: -10L) + 1L
+        val matched = fresh && source == 0 && tc?.get(6) == 0L &&
+            prior && second == targetSecond
+        b4827Status = if (matched)
+            "RECORDER GET MATCH: counter seconds=$second. Check physical Shogun display. Firmware ACK unverified."
+        else "NO EXACT COUNTER MATCH: fresh=$fresh readSecond=${second ?: "NO_RX"} " +
+            "target=$targetSecond source=${source ?: "NO_RX"}. Inspect recorder, no retry."
+        android.util.Log.i("AtomRemoteB4827", "COUNTER_POST_GET_RESULT " +
+            "fresh=$fresh matched=$matched source=$source beforeSecond=${before[3]} " +
+            "targetSecond=$targetSecond readSecond=$second preserveOtherFields=$prior " +
+            "ack=UNVERIFIED noAutoRetry=true")
+        b4827Busy = false
+    }
+
+    // B48.28.1: ONE explicit operator action, followed by GET-only preflight and
+    // at most one experimental B48.28 SET reservation. No TX if baseline changed,
+    // GET is missing, transport is busy, source is not Record Run, or UI changed.
+    LaunchedEffect(b48281PreflightEpoch, bleAddress, linked, s05LiveGattAddress) {
+        if (b48281PreflightEpoch < 1 || !b48281PreflightBusy) return@LaunchedEffect
+        val before = b48281PreflightBefore.toMap()
+        val target = b48281PreflightTarget.toMap()
+        val requestedSource = b4829PreflightSourceId
+        // B48.29.4: hardware counter SET is supported only in recorder-editable
+        // Record Run and Auto Restart modes. All other source counters are GET-only.
+        if (requestedSource !in listOf(0, 1) ||
+            !(1..6).all { before.containsKey(it) && target.containsKey(it) } ||
+            before[6] != requestedSource.toLong() || target[6] != requestedSource.toLong()) {
+            b4828Status = "Preflight baseline incomplete, NO TX. Reload recorder counter."
+            b48281PreflightBusy = false
+            return@LaunchedEffect
+        }
+        val requestAt = android.os.SystemClock.elapsedRealtime()
+        val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_PREFLIGHT_REQUEST " +
+            "requested=$requested baseline=${before[1]}:${before[2]}:${before[3]} " +
+            "target=${target[1]}:${target[2]}:${target[3]} NO_TX_YET=true")
+        if (!requested) {
+            b4828Status = "Preflight GET actor unavailable, NO TX. Try Apply again after reading settles."
+            b48281PreflightBusy = false
+            return@LaunchedEffect
+        }
+        var fresh = false
+        var cancelled = false
+        for (step in 1..100) {
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode" ||
+                activeSheet != "b4819counter" || !b48281PreflightBusy) {
+                cancelled = true
+                break
+            }
+            if (b4824SourceFreshAtMs > requestAt && !b4719Busy) {
+                fresh = true
+                break
+            }
+        }
+        val read = b4715TimecodeFields(b4711LiveEvidence)
+        val selected = b4714SelectedId(b44SourceEvidence)
+        val counterSource = b4714TcGetSourceId(b4711LiveEvidence)
+        val unchanged = read != null && (1..6).all { read[it] == before[it] }
+        val editorUnchanged = tcHour.toLong() == target[1] &&
+            tcMinute.toLong() == target[2] && tcSecond.toLong() == target[3] &&
+            b4829DraftSourceId == requestedSource
+        val changedCounter = (1..3).any { target[it] != before[it] }
+        // B48.33 full editor: use the deliberately selected ABSOLUTE HH/MM/SS
+        // values, not a rebased delta. If current GET advanced since editing,
+        // refuse the SET; never overwrite a moving clock with a stale snapshot.
+        // Preserve frame, flag and source from the verified recorder GET.
+        val rebased = read?.toMutableMap()?.apply {
+            for (index in 1..3) this[index] = target.getValue(index)
+        }
+        val freshRawValid = read != null &&
+            read[1] in 0L..23L && read[2] in 0L..59L && read[3] in 0L..59L &&
+            read[4] in 0L..59L && read[5] in 0L..1L &&
+            read[6] == requestedSource.toLong()
+        val targetValid = rebased != null && rebased[1] in 0L..23L &&
+            rebased[2] in 0L..59L && rebased[3] in 0L..59L
+        val sourceMatch = selected == requestedSource && counterSource == requestedSource &&
+            b4829DraftSourceId == requestedSource
+        val noFrameOrFlagDrift = read != null && (5..6).all { read[it] == before[it] } &&
+            (requestedSource != 0 || read[4] == before[4])
+        val consent = requestedSource == 0 || (requestedSource == 1 && b4829ExternalConsent)
+        val eligible = !cancelled && fresh && editorUnchanged && changedCounter &&
+            freshRawValid && targetValid && sourceMatch && noFrameOrFlagDrift &&
+            unchanged && consent &&
+            !b4828Attempted && !b4827Attempted &&
+            !b4828Busy && !b4827Busy && !b4824PilotBusy && !b4824PilotAttempted &&
+            !b4719Busy && !b12BatchRunning && linked && s05AddressMatch && s10GetEnabled
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_PREFLIGHT_RESULT " +
+            "source=$selected requestedSource=$requestedSource tcSource=$counterSource " +
+            "fresh=$fresh unchanged=$unchanged editorUnchanged=$editorUnchanged " +
+            "changedCounter=$changedCounter targetValid=$targetValid sourceMatch=$sourceMatch " +
+            "preserved=$noFrameOrFlagDrift consent=$consent eligible=$eligible " +
+            "cancelled=$cancelled NO_TX_YET=true")
+        if (!eligible || read == null || rebased == null) {
+            b4828Status = "NO TX: refresh=$fresh source=$selected/$counterSource target=$requestedSource " +
+                "changedCounter=$changedCounter frameFlag=$noFrameOrFlagDrift. Reload if recorder changed."
+            b48281PreflightBusy = false
+            return@LaunchedEffect
+        }
+        val events = s11ReadLiveGattEvents()
+        // The GATT guard independently enforces source 0/1 and bounded values,
+        // pairing, PacketLink admission and one write per connection.
+        val reserved = b4828SendCounterEditPilot(
+            read.getValue(1).toInt(), read.getValue(2).toInt(),
+            read.getValue(3).toInt(), read.getValue(4).toInt(),
+            read.getValue(5).toInt(), read.getValue(6).toInt(),
+            rebased.getValue(1).toInt(), rebased.getValue(2).toInt(),
+            rebased.getValue(3).toInt(), true)
+        b4828Attempted = true // locked until a later exact dual-GET proof re-arms it
+        b48281PreflightBusy = false
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_UI_ONE_SHOT " +
+            "reserved=$reserved source=$requestedSource target=${rebased[1]}:${rebased[2]}:${rebased[3]} " +
+            "fromFreshGET=true noAutoRetry=true")
+        if (!reserved) {
+            b4828Status = "SET reservation blocked, NO TX. Reconnect before another hardware test."
+            return@LaunchedEffect
+        }
+        b4828Expected = rebased.toMap()
+        b48291PhysicalPending = false
+        b48291PhysicalExpected = emptyMap()
+        b48291PhysicalFreshAtMs = 0L
+        // B48.30: retain one idle confirmation within this open editor.
+        // Source switching or closing the sheet resets that consent below.
+        b4828EventBaseline = events
+        b4828Busy = true
+        b4828Status = "Counter SET reserved, waiting for PacketLink delivery..."
+        b4828Epoch += 1
+    }
+
+    // B48.28 readback-only verification; never re-issues a SET on failure.
+    LaunchedEffect(b4828Epoch, bleAddress, linked, s05LiveGattAddress) {
+        if (b4828Epoch < 1 || !b4828Busy) return@LaunchedEffect
+        val target = b4828Expected
+        val baseline = b4828EventBaseline
+        var delivered = false
+        var cancelled = false
+        for (tick in 1..60) {
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+            val delta = b02EventDelta(baseline, s11ReadLiveGattEvents())
+            if (delta.any { it.contains("TRANSPORT DELIVERED label=B4828.TimecodeCounterEditPilot") }) {
+                delivered = true; break
+            }
+            if (delta.any { it.contains("COUNTER_EDIT_RESERVATION_CANCEL") }) {
+                cancelled = true; break
+            }
+        }
+        if (!delivered) {
+            b4828Status = if (cancelled) "Reservation expired, NO TX. Reconnect before another test."
+                else "Transport delivery uncertain. Refresh GET and inspect physical Shogun. NO RETRY."
+            android.util.Log.w("AtomRemoteB4828", "COUNTER_EDIT_POST_SET_UNCERTAIN " +
+                "delivered=false cancelled=$cancelled noAutoRetry=true")
+            b4828Busy = false
+            return@LaunchedEffect
+        }
+        val started = android.os.SystemClock.elapsedRealtime()
+        b4828Status = "Transport delivered, reading fresh Counter + Source GET..."
+        val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_POST_GET_REQUEST requested=$requested noSecondSET=true")
+        if (!requested) {
+            b4828Status = "GET unavailable, use manual Refresh; no automatic retry."
+            b4828Busy = false
+            return@LaunchedEffect
+        }
+        var fresh = false
+        for (step in 1..120) {
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode") break
+            if (b4824SourceFreshAtMs > started && !b4719Busy) { fresh = true; break }
+        }
+        val tc = b4715TimecodeFields(b4711LiveEvidence)
+        val source = b4714SelectedId(b44SourceEvidence)
+        val requestedSource = target[6]?.toInt()
+        val sameMode = fresh && source == requestedSource && tc?.get(6) == target[6]
+        val exact = sameMode && (1..6).all { tc?.get(it) == target[it] }
+        val result = when {
+            exact && requestedSource == 0 -> "RECORDER GET MATCH (Record Run). Check physical Shogun."
+            exact -> "GET equals request for ${b4714SourceName(requestedSource ?: -1)}. " +
+                "External clock may overwrite it: check physical Shogun; NOT FINAL."
+            sameMode -> "Source remains ${b4714SourceName(requestedSource ?: -1)}, " +
+                "but counter differs (may advance or reject SET). Inspect physical Shogun."
+            else -> "Counter source/get stale or changed; NO SUCCESS CLAIM."
+        }
+        b4828Status = result + " No retry; firmware ACK unverified."
+        // B48.29.3: once the recorder showed a fresh, same-mode but
+        // non-matching GET, freeze this failed source. Other source modes can
+        // be recovered only by a separate, explicit fresh dual GET action.
+        if (sameMode && !exact && requestedSource in listOf(0, 1)) {
+            b48293MismatchSourceId = requestedSource ?: -1
+            android.util.Log.w("AtomRemoteB48293", "COUNTER_SOURCE_MISMATCH_LOCK " +
+                "failedSource=$requestedSource fresh=$fresh sameMode=$sameMode " +
+                "noTX=true nextSourceRequiresNewGET=true noAutoRetry=true")
+        }
+        // B48.30: 0 Record Run and 1 Auto Restart have matched recorder GET
+        // evidence. Re-arm the exact, queued 0x0450 reservation for the NEXT
+        // operator tap, then seed HH/MM/SS from the *new* recorder values.
+        // Neither missing transport delivery nor a mismatch can re-arm or retry.
+        var b4830Rearmed = false
+        if (exact && requestedSource != null && requestedSource in listOf(0, 1) &&
+            target.keys.containsAll((1..6).toList()) && tc != null) {
+            b4830Rearmed = b48291RearmCounterAfterReadback(
+                requestedSource, target.getValue(1).toInt(), target.getValue(2).toInt(),
+                target.getValue(3).toInt(), target.getValue(4).toInt(),
+                target.getValue(5).toInt())
+            if (b4830Rearmed) {
+                b4828Attempted = false
+                b4828DraftBaseline = tc.toMap()
+                b4829DraftSourceId = requestedSource
+                tcHour = tc.getValue(1).toInt()
+                tcMinute = tc.getValue(2).toInt()
+                tcSecond = tc.getValue(3).toInt()
+                tcFrame = tc.getValue(4).toInt()
+                b48291PhysicalPending = false
+                b48291PhysicalExpected = emptyMap()
+                b48291PhysicalFreshAtMs = 0L
+                b4830CounterSeedPending = false
+                b4828Status = "Counter updated and verified. Adjust HH, MIN or SEC and Apply again."
+            } else {
+                b4828Status = "Fresh GET matched, but transport re-arm was blocked. " +
+                    "No retry; refresh and inspect the recorder."
+            }
+        }
+        android.util.Log.i("AtomRemoteB4830", "COUNTER_AFTER_APPLY_AUTO_LOAD " +
+            "source=$requestedSource exact=$exact rearmed=$b4830Rearmed noTX=true")
+        android.util.Log.i("AtomRemoteB4829", "SOURCE_AWARE_COUNTER_READBACK " +
+            "source=$requestedSource sameMode=$sameMode exact=$exact " +
+            "expected=${target[1]}:${target[2]}:${target[3]} " +
+            "actual=${tc?.get(1)}:${tc?.get(2)}:${tc?.get(3)} physicalPending=true")
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_POST_GET_RESULT " +
+            "fresh=$fresh matched=$exact source=$source requestedSource=$requestedSource " +
+            "readHour=${tc?.get(1)} " +
+            "readMinute=${tc?.get(2)} readSecond=${tc?.get(3)} targetHour=${target[1]} " +
+            "targetMinute=${target[2]} targetSecond=${target[3]} " +
+            "framePreserved=${tc?.get(4) == target[4]} flagPreserved=${tc?.get(5) == target[5]} " +
+            "ack=UNVERIFIED noAutoRetry=true")
+        if (!b4830Rearmed) {
+            b4828DraftBaseline = emptyMap()
+            b4829DraftSourceId = -1
+        }
+        b4828Busy = false
+    }
+
+    // B48.29.3: EXPLICIT read-only recovery for a different recorder source
+    // after a proven same-source counter mismatch. This is not an ACK or SET.
+    LaunchedEffect(b48293RecoveryEpoch, bleAddress, linked, s05LiveGattAddress) {
+        if (b48293RecoveryEpoch < 1 || !b48293RecoveryBusy) return@LaunchedEffect
+        val failedSource = b48293MismatchSourceId
+        if (failedSource !in listOf(0, 1) || !b4828Attempted ||
+            b4828Busy || b48281PreflightBusy || b4824PilotBusy || !linked ||
+            !s05AddressMatch || settingsTab != "timecode") {
+            b4828Status = "Recovery blocked: no proven mismatched write / transport busy. NO TX."
+            b48293RecoveryBusy = false
+            return@LaunchedEffect
+        }
+        val start = android.os.SystemClock.elapsedRealtime()
+        val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+        android.util.Log.i("AtomRemoteB48293", "COUNTER_NEW_SOURCE_RECOVERY_GET " +
+            "requested=$requested failedSource=$failedSource NO_TX=true")
+        if (!requested) {
+            b4828Status = "Recovery GET actor unavailable. NO TX; try refresh later."
+            b48293RecoveryBusy = false
+            return@LaunchedEffect
+        }
+        var fresh = false
+        for (tick in 1..100) {
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch || settingsTab != "timecode" ||
+                activeSheet != "b4819counter" || !b48293RecoveryBusy ||
+                b48293MismatchSourceId != failedSource) break
+            if (b4824SourceFreshAtMs > start && !b4719Busy) { fresh = true; break }
+        }
+        val newSource = b4714SelectedId(b44SourceEvidence)
+        val counterSource = b4714TcGetSourceId(b4711LiveEvidence)
+        val fields = b4715TimecodeFields(b4711LiveEvidence)
+        val validCounter = fields != null && fields[1] in 0L..23L &&
+            fields[2] in 0L..59L && fields[3] in 0L..59L &&
+            fields[4] in 0L..59L && fields[5] in 0L..1L &&
+            fields[6] == newSource?.toLong()
+        val safe = fresh && newSource in listOf(0, 1) &&
+            newSource != failedSource && counterSource == newSource &&
+            validCounter && !b4719Busy && !b4828Busy && !b48281PreflightBusy &&
+            !b4824PilotBusy && linked && s05AddressMatch &&
+            b48293MismatchSourceId == failedSource && b4828Attempted
+        val granted = if (safe && newSource != null)
+            b48293RearmForVerifiedNewSource(failedSource, newSource) else false
+        android.util.Log.i("AtomRemoteB48293", "COUNTER_NEW_SOURCE_RECOVERY_RESULT " +
+            "failedSource=$failedSource newSource=$newSource counterSource=$counterSource " +
+            "fresh=$fresh validCounter=$validCounter granted=$granted NO_TX=true " +
+            "noRetryFailedSource=true")
+        if (granted) {
+            b4828Attempted = false
+            b4828DraftBaseline = emptyMap()
+            b4829DraftSourceId = -1
+            b4829ExternalConsent = false
+            b48291PhysicalPending = false
+            b48291PhysicalExpected = emptyMap()
+            b48291PhysicalFreshAtMs = 0L
+            b48293MismatchSourceId = -1
+            b4828Status = "Source ${b4714SourceName(newSource ?: -1)} verified. " +
+                "Counter unlocked for ONE manual edit; reload counter. " +
+                "Failed source remains blocked this BLE session. NO TX on recovery."
+        } else {
+            b4828Status = "Recovery denied: fresh=$fresh source=$newSource " +
+                "counterSource=$counterSource failed=$failedSource. NO TX, no retry."
+        }
+        b48293RecoveryBusy = false
+    }
+
+    // B48.26: READBACK-ONLY manual recovery after an uncertain or timed-out SET.
+    // Never initiates a SET. A previous source attempt can re-arm ONLY after a
+    // new typed grouped 0x844D + 0x844E GET after the user's original tap.
+    // GATT's existing b4825LastQueuedSourceTarget gate still enforces re-arm.
+    LaunchedEffect(b4824SourceFreshAtMs, b4824PilotAttempted, b4824PilotBusy,
+        bleAddress, linked, s05LiveGattAddress) {
+        if (!b4824PilotAttempted || b4824PilotBusy || !linked || !s05AddressMatch ||
+            b4826SourceIntentAtMs <= 0L || b4824SourceFreshAtMs <= b4826SourceIntentAtMs ||
+            b4719Busy || b4824PilotTarget !in listOf(0, 1, 2, 4, 5)) return@LaunchedEffect
+        val actualSource = b4714SelectedId(b44SourceEvidence)
+        val actualTcSource = b4714TcGetSourceId(b4711LiveEvidence)
+        if (actualSource == b4824PilotTarget && actualTcSource == b4824PilotTarget) {
+            b4824PilotAttempted = false
+            b48242SourceDraftEdited = false
+            b4753TcSourceDraft = b4714SourceName(actualSource!!)
+            b4824PilotStatus = "Manual dual GET confirmed ${b4714SourceName(actualSource)}. Next source selectable (firmware ACK unverified)."
+            android.util.Log.i("AtomRemoteB4826", "SOURCE_MANUAL_GET_REARM " +
+                "target=$actualSource counter=$actualTcSource noSET=true nextTapEnabled=true")
+        }
+    }
+
+    // B48.33.2: a CONFIRM reserves exactly one command. The GATT tick may wait
+    // for ATT/PacketLink READY. Observe the actual queue outcome before POST GET.
+    // This effect ONLY READS status and CANCELS if leaving; it never sends SET.
+    LaunchedEffect(b48334OffsetAwaitTarget, bleAddress, linked, s05LiveGattAddress, activeSheet) {
+        val target = b48334OffsetAwaitTarget
+        val before = b48334OffsetAwaitBefore
+        if (target !in 0..20 || before !in 0..20) return@LaunchedEffect
+        for (poll in 0..95) {
+            if (!linked || !s05AddressMatch || settingsTab != "timecode" ||
+                activeSheet !in listOf("b4819offset", "b4770offset")) {
+                b48334CancelPendingOffset()
+                b4768PendingTarget = -1
+                b4768SentAtMs = 0L
+                b48334OffsetAwaitTarget = -1
+                b4832OffsetPilotUsed = false
+                b4785UiStatus = "Offset reservation cancelled on navigation. No new SET."
+                return@LaunchedEffect
+            }
+            val result = b48334ReadOffsetStatus()
+            if (result == "QUEUED:$target:$before") {
+                b4768SentAtMs = android.os.SystemClock.elapsedRealtime()
+                b48334OffsetAwaitTarget = -1
+                b4785UiStatus = "OFFSET QUEUED. Reading back recorder; firmware ACK unverified."
+                android.util.Log.i("AtomRemoteB48334", "OFFSET_UI_QUEUE_CONFIRMED target=$target " +
+                    "before=$before queued=true postGetNowAllowed=true ack=UNVERIFIED")
+                return@LaunchedEffect
+            }
+            if (result == "NO_TX:$target:$before") {
+                b48334OffsetAwaitTarget = -1
+                b4768PendingTarget = -1
+                b4768SentAtMs = 0L
+                b4832OffsetPilotUsed = false
+                b4785UiStatus = "Transport busy timeout/cancel. NO TX; refresh recorder before any new attempt."
+                android.util.Log.w("AtomRemoteB48334", "OFFSET_UI_NO_TX target=$target " +
+                    "before=$before noAutoRetry=true")
+                return@LaunchedEffect
+            }
+            kotlinx.coroutines.delay(100L)
+        }
+        b48334CancelPendingOffset() // bounded local reservation, no BLE TX
+        b48334OffsetAwaitTarget = -1
+        b4768PendingTarget = -1
+        b4768SentAtMs = 0L
+        b4832OffsetPilotUsed = false
+        b4785UiStatus = "Offset admission timed out, not verified. Refresh GET before retry."
+        android.util.Log.w("AtomRemoteB48334", "OFFSET_UI_TIMEOUT noAutoRetry=true")
+    }
+
+    // B48.32: a write can be queued without the firmware ACK being decoded.
+    // Request one read-only Source + Timecode + Offset GET after delivery has
+    // had time to drain. An inconclusive GET is NOT permission to retry SET.
+    LaunchedEffect(b4768SentAtMs, bleAddress, linked, s05LiveGattAddress) {
+        val sentAt = b4768SentAtMs
+        if (sentAt <= 0L || b4768PendingTarget !in 0..20) return@LaunchedEffect
+        kotlinx.coroutines.delay(2600L)
+        if (b4768SentAtMs == sentAt && b4768PendingTarget in 0..20 &&
+            linked && s05AddressMatch && settingsTab == "timecode" && s10GetEnabled) {
+            val requested = b4721RefreshRequests.trySend(Unit).isSuccess
+            android.util.Log.i("AtomRemoteB4832", "OFFSET_POST_SET_GET_SCHEDULED " +
+                "target=$b4768PendingTarget requested=$requested ack=UNVERIFIED noTX=true")
+            if (!requested) b4767Result = "SET queued; tap REFRESH OFFSET to verify recorder. No retry."
+        }
+    }
+
     // B47.86: evaluate Apply preparation ONLY after a new *completed* grouped GET.
     // This is preparation for an explicit confirmation dialog, NOT an effect-driven TX.
     LaunchedEffect(b4767TripleGetAtMs, b4719Busy, b12BatchRunning, b4786PrepareTarget, activeSheet) {
         val selected = b4786PrepareTarget ?: return@LaunchedEffect
-        if (settingsTab != "timecode" || activeSheet != "b4770offset") {
+        if (settingsTab != "timecode" || activeSheet !in listOf("b4770offset", "b4819offset")) {
             b4786PrepareTarget = null
             b4785UiStatus = "Apply preparation cancelled on navigation. No TX."
             return@LaunchedEffect
@@ -1747,7 +3246,32 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
             selectedId == 5 && tcSource == 5 && fromGet in 0..20 &&
             selected in 0..20 && selected != fromGet && b4768PendingTarget == -1
         b4786PrepareTarget = null
-        if (good) {
+        if (good && activeSheet == "b4819offset") {
+            // This one-shot reservation is authorized by the operator's APPLY
+            // tap and a NEW matching GET. The existing PacketLink tick alone
+            // buffers TX. There is NO effect-driven automatic retry.
+            val before = fromGet ?: -1
+            val valid = !b4832OffsetPilotUsed && !b4719Busy &&
+                !b12BatchRunning && b4769DraftOffset == selected
+            val reserved = valid && b4767SendAirGluOffsetPilot(selected, before, 5, 5)
+            if (reserved) {
+                b4832OffsetPilotUsed = true
+                b48334OffsetAwaitTarget = selected
+                b48334OffsetAwaitBefore = before
+                b4768PendingTarget = selected
+                b4768PendingBefore = before
+                b4768SentAtMs = 0L
+                b4768PostGetMatched = false
+                b4768PhysicalConfirmed = false
+                b4767TripleGetAtMs = 0L
+                b4785UiStatus = "Applying Offset $selected; checking recorder..."
+            } else {
+                b4785UiStatus = "Offset not sent: transport busy or verification gate blocked. Refresh GET."
+            }
+            android.util.Log.i("AtomRemoteB4834", "OFFSET_DIRECT_APPLY_PREFLIGHT " +
+                "before=$before target=$selected reserved=$reserved NO_TX_YET=true")
+        } else if (good) {
+            // Legacy hidden diagnostics retain the older explicit dialog.
             b4785ConfirmTarget = selected
             b4785UiStatus = "Fresh GET $fromGet, AirGlu Source 5. Confirm $fromGet to $selected; no TX yet."
             android.util.Log.i("AtomRemoteB4786", "OFFSET_PREPARE_READY from=$fromGet target=$selected src=$selectedId tcSrc=$tcSource noTX=true")
@@ -1764,258 +3288,1228 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
             b37RefreshClock()
         }
     }
-    // B47.55: operator-facing Settings UI. Keep protocol evidence in source/logs,
-    // not on the main screen. Only verified recorder GET values are presented.
-    S02Group("RECORDER SETTINGS", "Read confirmed values from the connected recorder") {
-        S02Info("Connection", if (linked && s05AddressMatch) "Connected" else "Connect recorder first")
-        S02Notice("DO: use Refresh in Info, Date/Time or Timecode. Values appear only after recorder GET. " +
-            "DON'T: treat local previews or unavailable settings as applied. To change an unsupported setting, use the recorder screen.")
+    // B48.10: Final operator CONFIRM hands one locally validated DateSet request
+    // to GattClient. Only GattClient's existing serialized PacketLink process tick
+    // can buffer it in a genuine READY state. No UI log-based READY races.
+    LaunchedEffect(b4806Nonce, bleAddress, linked, s05LiveGattAddress, sheetKey) {
+        if (b4806Nonce <= 0 || !b4806WaitActive || sheetKey != "b47712date") return@LaunchedEffect
+        val raw = b4806Before
+        val target = b4806Target
+        val rxAt = b4806RxAt
+        val physicalDate = b4806ScreenDate
+        val physicalTime = b4809PhysicalTime
+        var result = "DATE_ATOMIC_CANCELLED; no request accepted, NO TX"
+        try {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val age = rxAt?.let { now - it }
+            val safety = b4807DateSetGate(raw, age, physicalDate, target, physicalTime)
+            val candidate = b4775DateOnlyTarget(raw, physicalDate, target, age)
+            val valid = safety.allowed && candidate != null && raw != null &&
+                target != null && b4806WaitActive && !b4806SenderCalled &&
+                linked && s05AddressMatch && sheetKey == "b47712date" &&
+                !b12BatchRunning && !b4719Busy && b4771IdleConsent &&
+                b4771PendingUtc == null && b4775ScreenDate == physicalDate &&
+                b4809PhysicalTime == physicalTime && b15Readbacks["dateTime"] == raw &&
+                b453LastDateRxMs == rxAt && b4775DayDirection in listOf(-1, 1)
+            if (valid) {
+                b4806SenderCalled = true // hard one-call ceiling, BEFORE callback
+                val eventsBefore = s11ReadLiveGattEvents()
+                val accepted = b4771SendDateSetPilot(candidate!!, raw!!)
+                android.util.Log.i("AtomRemoteB4810",
+                    "DATE_UI_TICK_REQUEST accepted=$accepted senderCalls=1 " +
+                        "baseline=$raw candidate=$candidate acknowledgement=UNVERIFIED")
+                if (accepted) {
+                    b4771MatchGet = false
+                    b4771PhysicalConfirmed = false
+                    result = "GATT tick request accepted; NOT TX/ACK. Await up to 4s."
+                    b4806Status = result
+                    // The GATT event list is the ONLY proof of buffer admission.
+                    // No second invocation of b4771SendDateSetPilot on timeout.
+                    for (i in 1..48) {
+                        kotlinx.coroutines.delay(100L)
+                        val delta = b02EventDelta(eventsBefore, s11ReadLiveGattEvents())
+                        val buffer = delta.lastOrNull { it.contains("B4810 DATE_ATOMIC_BUFFER_RESULT") }
+                        val cancel = delta.lastOrNull { it.contains("B4810 DATE_ATOMIC_CANCEL") }
+                        if (buffer != null) {
+                            if (buffer.contains("buffered=true")) {
+                                // Only an actual PacketLink BUFFER event creates a local pending readback.
+                                b4771PendingUtc = candidate
+                                b4771SentMs = now
+                                result = "PacketLink BUFFERED one candidate; firmware ACK unverified. GET and physically check Shogun."
+                            } else {
+                                result = "PacketLink buffer refused once; NO confirmed TX. GET/physical check."
+                            }
+                            break
+                        }
+                        if (cancel != null) {
+                            result = "GATT date request expired/cancelled; NO TX. No retry."
+                            break
+                        }
+                    }
+                    if (result.startsWith("GATT tick request accepted"))
+                        result = "No GATT buffer evidence within 4.8s. Treat as UNVERIFIED, GET and physically check."
+                } else result = "GATT one-shot request BLOCKED; NO TX. No retry."
+            } else {
+                result = "DateSet safety/physical GET gate BLOCKED: ${safety.explanation}; NO TX"
+                android.util.Log.w("AtomRemoteB4810", "DATE_UI_PREFLIGHT_BLOCKED noTX=true")
+            }
+        } finally {
+            b4806WaitActive = false
+            b4771ArmedUtc = null
+            b4771IdleConsent = false
+            b4806Status = result
+            b4771Result = result
+            android.util.Log.i("AtomRemoteB4810", "DATE_UI_FINAL result=$result noAutoRetry=true")
+        }
     }
 
+
+    // B48.00: focused Settings presentation. Recorder GET producers, decoders,
+    // operator evidence and locked SET routines above/below remain unchanged.
+    // The main screen shows only fields supported by actual recorder readbacks.
     Row(
-        modifier = Modifier.fillMaxWidth()
-            .background(Color(0xFF27292D), RoundedCornerShape(13.dp))
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp)
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         settingsTabs.forEach { (tabKey, tabLabel) ->
             val selected = settingsTab == tabKey
-            Box(
-                modifier = Modifier.weight(1f)
-                    .background(if (selected) Color(0xFF414247) else Color.Transparent, RoundedCornerShape(9.dp))
-                    .clickable { settingsTab = tabKey }
-                    .padding(horizontal = 2.dp, vertical = 12.dp),
-                contentAlignment = Alignment.Center
+            Surface(
+                modifier = Modifier.weight(1f).height(38.dp)
+                    .clickable { settingsTab = tabKey },
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) Color(0xFF0A2B30) else Color(0xFF081115),
+                border = BorderStroke(if (selected) 1.5.dp else 1.dp,
+                    if (selected) S02Cyan else Color(0xFF1F343A))
             ) {
-                Text(tabLabel, color = if (selected) Color.White else S02Muted,
-                    fontSize = 11.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1)
+                Box(contentAlignment = Alignment.Center) {
+                    Text(tabLabel.uppercase(), color = if (selected) Color.White else S02Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1)
+                }
             }
         }
     }
 
+    val b48174RefreshAllowed = linked && s05AddressMatch && s10GetEnabled && when (settingsTab) {
+        "info" -> !b4723InfoBusy
+        "date" -> !b12BatchRunning
+        "timecode" -> !b4719Busy && !b12BatchRunning
+        "general" -> !b48195GeneralBusy && !b4837OverlayBusy &&
+            !b48195CoolingBusy.value && !b48195TurboBusy.value && !b48195DimBusy.value
+        else -> false
+    }
+    com.atomosremote.nativeapp.ui.B48174ModuleHeading(
+        settingsTabs.firstOrNull { it.first == settingsTab }?.second ?: "Settings",
+        b48174RefreshAllowed
+    ) {
+        when (settingsTab) {
+            "info" -> { b4723InfoRefreshRequests.trySend(Unit); Unit }
+            "date" -> b37RefreshClock()
+            "timecode" -> { b4721RefreshRequests.trySend(Unit); Unit }
+            "general" -> { b4837RefreshNonce += 1 }
+            else -> Unit
+        }
+    }
+    connectionStatus()
+
     when (settingsTab) {
         "info" -> {
-            S02Group("RECORDER IDENTITY", "Fresh DeviceInfo 0x84B0 GET  |  Read only") {
+            S02Group("INFO", "Connected recorder information") {
                 val fw2 = b4723InfoFields["deviceField2"]
                 val fw5 = b4723InfoFields["deviceField5"]
-                S02Info("DeviceInfo status", b4723InfoStatus)
-                S02Info("Model", b4723InfoFields["model"] ?: "Not verified")
-                S02Info("Device ID", b4723InfoFields["deviceId"] ?: "Not verified")
-                S02Info("Firmware", if (!fw2.isNullOrBlank() && fw2 == fw5) fw2 else "Not verified: field 2 / 5 mismatch or missing")
-                Button(onClick = { b4723InfoRefreshRequests.trySend(Unit) },
-                    enabled = linked && s05AddressMatch && s10GetEnabled && !b4723InfoBusy,
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text(if (b4723InfoBusy) "READING..." else "GET RECORDER DEVICE INFO")
+                S02Info("Model", b4723InfoFields["model"] ?: "Not available")
+                S02Info("Device ID", b4723InfoFields["deviceId"] ?: "Not available")
+                S02Info("Firmware", if (!fw2.isNullOrBlank() && fw2 == fw5) fw2 else "Not available")
+                S02RowItem("Device details", "Open", "Additional verified information") {
+                    activeSheet = "b4770info"
                 }
-                S02Notice("Tap an individual row to view its source, fresh GET availability and SET status. Values from Android / BLE are explicitly marked as app metadata.")
-            }
-            S02Group("DEVICE INFO FIELDS", "Recorder GET fields; each row opens its own bottom sheet") {
-                b4753Catalog.filter { it.section == "Info" && it.id in 1..5 }.forEach { field ->
-                    val value = b4772InfoWireValue(field.id, b4723InfoFields) ?: "Not verified"
-                    S02RowItem(field.name, value,
-                        if (field.id == 5) "0x84B0 raw field, meaning unverified" else "Recorder 0x84B0 GET | Read only") {
-                        activeSheet = "b4772field:${field.id}"
-                        android.util.Log.i("AtomRemoteB4772", "SHEET_OPEN info_field=${field.id} noSET=true")
-                    }
-                }
-            }
-            S02Group("APP / CONNECTION INFO", "Not recorder DeviceInfo fields") {
-                b4753Catalog.filter { it.section == "Info" && it.id in 6..10 }.forEach { field ->
-                    val value = when (field.id) {
-                        6 -> recorderName.ifBlank { "Unavailable" }
-                        7 -> bleAddress.ifBlank { "Unavailable" }
-                        8 -> if (linked && s05AddressMatch) "Remote linked" else "Not linked"
-                        9 -> appVersion
-                        10 -> if (s05AddressMatch && b04Identity.preflightPassed) b04Identity.pairingBcid ?: "Unavailable" else "Unavailable"
-                        else -> "Unavailable"
-                    }
-                    S02RowItem(field.name, value, "App / link metadata | No recorder SET") {
-                        activeSheet = "b4772field:${field.id}"
-                        android.util.Log.i("AtomRemoteB4772", "SHEET_OPEN info_field=${field.id} noSET=true")
-                    }
-                }
-            }
-            S02Group("OTHER DEVICE INFO", "Unavailable fields remain visible, not invented") {
-                b4753Catalog.filter { it.section == "Info" && it.id in 11..23 }.forEach { field ->
-                    val locked = field.id == 22 || field.id == 23
-                    S02RowItem(field.name, if (locked) "LOCKED" else "Unverified",
-                        if (locked) "Unsafe system action permanently disabled" else "No mapped GET / SET", danger = locked) {
-                        activeSheet = "b4772field:${field.id}"
-                        android.util.Log.i("AtomRemoteB4772", "SHEET_OPEN info_field=${field.id} noSET=true")
-                    }
-                }
+
             }
         }
         "date" -> {
-            S02Group("DATE & TIME", "Recorder GET values • tap a field for its bottom sheet") {
-                val raw = b15Readbacks["dateTime"]
-                val ageMs = b4762RxAgeMs
-                val fresh = linked && s05AddressMatch && raw != null &&
-                    ageMs != null && ageMs in 0L..90000L
-                val physicalDate = try {
-                    java.time.LocalDate.parse(b4775ScreenDate, java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
-                    b4775ScreenDate
-                } catch (_: Exception) { null }
-                val rawDate = raw?.substringBefore(' ')
-                val rawTime = raw?.substringAfter(' ', "")?.takeIf { it.length == 8 }
-                S02RowItem("Date", physicalDate ?: "Confirm recorder date", if (physicalDate != null)
-                    "GET 0x84B5 available • Date SET pilot in this sheet • physical date is manually confirmed"
-                    else "GET 0x84B5 raw: ${rawDate ?: "not received"} • Open to test Date SET") {
-                    activeSheet = "b47712date"
-                    b4771ArmedUtc = null
-                    // B47.84: opening the field requests the EXISTING GET, never a SET.
-                    if (linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning) b37RefreshClock()
-                    android.util.Log.i("AtomRemoteB4784", "UI_DATE_OPEN autoGet=true setStatus=${b4771Result.take(90)}")
+            // Operator layout only: the clock GET remains the source of displayed values.
+            S02Group("DATE & TIME", "Last recorder GET (phone-local view)") {
+                val zone = java.time.ZoneId.systemDefault()
+                val display = b4762ProjectReferenceClock(b15Readbacks["dateTime"],
+                    zone.id, b16Format?.second, b4762RxAgeMs)
+                val date = display?.take(10) ?: "--/--/----"
+                val time = display?.drop(11) ?: "--:--"
+                S02RowItem("Date", date, "Edit day, month or year") {
+                    activeSheet = "b4818date"
                 }
-                S02RowItem("Time", rawTime?.let { "RAW $it" } ?: "GET required",
-                    "UTC-like wire GET only; not recorder's selected local timezone") {
-                    activeSheet = "b47712time"
-                    b4771Seeded = false; b4771ArmedUtc = null
-                    android.util.Log.i("AtomRemoteB4773", "SHEET_OPEN field=TIME fresh=$fresh")
+                S02RowItem("Time", time, "Edit hour, minute or second") {
+                    // Editor opens without a GET. The user has a pinned manual REFRESH.
+                    activeSheet = "b4818time"
                 }
-                S02RowItem("12 / 24-hour format", when (b16Format?.second) {
-                    0 -> "24-hour"; 1 -> "12-hour"; else -> "GET required"
-                }, "Recorder 0x84B7 f2 • GET available; SET locked") {
-                    activeSheet = "dateformat"
-                    android.util.Log.i("AtomRemoteB4773", "SHEET_OPEN field=TIME_FORMAT")
-                }
-                Button(onClick = b37RefreshClock,
-                    enabled = linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning,
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text(if (b12BatchRunning) "READING RECORDER..." else "GET DATE + TIME + FORMAT")
-                }
-                S02Notice("Date/time 0x84B5 is UTC-like. Recorder local time cannot be " +
-                    "derived without its selected timezone. Date SET uses physical screen DATE " +
-                    "plus a one-day delta, never Sydney/Karachi guessing.")
+                S02Info("Clock format", when (b16Format?.second) {
+                    0 -> "24-hour"; 1 -> "12-hour"; else -> "Not available"
+                })
+
             }
         }
         "timecode" -> {
-            S02Group("TIMECODE", "Verified GET values • live seconds • individual GET / SET sheets") {
+            S02Group("TIMECODE", "Recorder values and controls") {
                 val tcFields = b4715TimecodeFields(b4711LiveEvidence)
-                val sourceId = b4714SelectedId(b44SourceEvidence)
-                val tcSourceId = b4714TcGetSourceId(b4711LiveEvidence)
-                val liveCounter = if (tcFields != null) {
+                val selectedSourceId = b4714SelectedId(b44SourceEvidence)
+                val counterSourceId = b4714TcGetSourceId(b4711LiveEvidence)
+                // Only matching independent GETs authorize mode-specific editors.
+                val currentSourceId = selectedSourceId?.takeIf {
+                    counterSourceId != null && counterSourceId == it
+                }
+                val runningCounter = if (tcFields != null) {
                     if (b4719Advances && b4719AnchorMs != null)
                         b4720SecondsOnly(b4711LiveEvidence,
                             (b4719TickMs - b4719AnchorMs!!).coerceIn(0L, 120000L), true)
                     else b4720SecondsOnly(b4711LiveEvidence, 0L, false)
-                } else "GET required"
-                val offsetRead = b4715DecodeWire(b4711OffsetEvidence, "0x844F")
-                    ?.takeIf { it.keys == setOf(1) }?.get(1)
-                val isAirGlu = sourceId == 5 && tcSourceId == 5
-                S02RowItem("Timecode Counter", liveCounter,
-                    if (b4719Advances) "HH:MM:SS running (estimated between recorder GETs) • FF --" else
-                        "HH:MM:SS last recorder GET • FF --") {
-                    activeSheet = "tc"
-                    if (linked && s05AddressMatch && s10GetEnabled && !b4719Busy && !b12BatchRunning)
-                        b4721RefreshRequests.trySend(Unit)
-                    android.util.Log.i("AtomRemoteB4784", "UI_TC_COUNTER_OPEN get=${tcFields != null} setter=UNVERIFIED noSET=true")
+                } else "Not available"
+                val offsetTyped = if (currentSourceId == 5)
+                    b4715DecodeWire(b4711OffsetEvidence, "0x844F")
+                        ?.takeIf { it.keys == setOf(1) }?.get(1)
+                else null
+                // B48.36: Date/Time-style value rows only. The verified GET/SET
+                // pipeline is preserved; these rows are presentation only.
+                S02RowItem("Source",
+                    currentSourceId?.let { b4714SourceName(it) } ?: "--",
+                    "Select a timecode source") {
+                    android.util.Log.i("AtomRemoteB4819", "TIMECODE_SHEET_OPEN section=SOURCE source=$currentSourceId noTX=true")
+                    activeSheet = "b4819source"
                 }
-                val sourceText = when {
-                    sourceId != null && tcSourceId != null && sourceId != tcSourceId -> "Mismatch"
-                    else -> (sourceId ?: tcSourceId)?.let { b4714SourceName(it) } ?: "GET required"
+                S02RowItem("Counter", if (tcFields != null) runningCounter else "--",
+                    if (currentSourceId in listOf(0, 1)) "HH / MM / SS" else "Recorder controlled") {
+                    android.util.Log.i("AtomRemoteB4819", "TIMECODE_SHEET_OPEN section=COUNTER source=$currentSourceId noTX=true")
+                    activeSheet = "b4819counter"
                 }
-                S02RowItem("Timecode Source", sourceText,
-                    "Source GET 0x844D • tap for source choices / SET status") {
-                    activeSheet = "source"
-                    if (linked && s05AddressMatch && s10GetEnabled && !b4719Busy && !b12BatchRunning)
-                        b4721RefreshRequests.trySend(Unit)
-                    android.util.Log.i("AtomRemoteB4784", "UI_TC_SOURCE_OPEN id=${sourceId ?: -1} setter=UNVERIFIED noSET=true")
+                if (currentSourceId == 5) {
+                    S02RowItem("AirGlu Offset", offsetTyped?.toString() ?: "--", "0 to 20") {
+                        android.util.Log.i("AtomRemoteB4819", "TIMECODE_SHEET_OPEN section=OFFSET source=5 noTX=true")
+                        activeSheet = "b4819offset"
+                    }
                 }
-                S02RowItem("TC Offset", offsetRead?.let { "$it (GET)" } ?: "GET required",
-                    if (isAirGlu) "AirGlu Source 5 • GET verified • tap to edit 0..20 and test SET"
-                    else "Source-specific value • SET disabled unless AirGlu Source 5") {
-                    activeSheet = "b4770offset"
-                    if (linked && s05AddressMatch && s10GetEnabled && !b4719Busy && !b12BatchRunning)
-                        b4721RefreshRequests.trySend(Unit)
-                    android.util.Log.i("AtomRemoteB4784", "UI_TC_OFFSET_OPEN source=${sourceId ?: -1} f1=${offsetRead ?: -1} autoGet=true")
-                }
-                S02RowItem("Use Drop Frame", "Not verified", "Independent GET / SET mapping pending") {
-                    activeSheet = "drop"
-                }
-                S02RowItem("HDMI Out Timecode", "Not verified", "Independent GET / SET mapping pending") {
-                    activeSheet = "tchdmi"
-                }
-                Button(onClick = { b4721RefreshRequests.trySend(Unit) },
-                    enabled = linked && s05AddressMatch && s10GetEnabled && !b4719Busy && !b12BatchRunning,
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text(if (b4719Busy) "READING TIMECODE..." else "GET COUNTER + SOURCE + OFFSET")
-                }
-                S02Info("Recorder GET", b4719Status)
-                S02Notice("Counter HH:MM:SS advances from recorder snapshots when running. FF is deliberately --; " +
-                    "no frame rate is invented. Each field opens its own bottom sheet to edit or see the SET gate.")
+                // B48.35: real ON/OFF from Timecode GET f5; capability from Source GET f4.
+                // No inferred source-based status if either GET is unavailable/mismatched.
+                val dfRead = b4835DropFrameReadback(b44SourceEvidence, b4711LiveEvidence)
+                S02RowItem("Use Drop Frame",
+                    when (dfRead?.first) { 1 -> "ON"; 0 -> "OFF"; else -> "--" },
+                    when {
+                        dfRead == null -> "Loading..."
+                        dfRead.second -> "ON / OFF"
+                        else -> "Recorder controlled"
+                    }) { activeSheet = "b4819drop" }
+                // Unverified HDMI Out diagnostics remain hidden in operator overview.
+
             }
         }
         "general" -> {
-            S02Group("COOLING & DISPLAY", "Recorder values pending verified typed GET") {
-                b4753Catalog.filter { it.section == "General" && it.id in 46..48 }.forEach { field ->
-                    S02RowItem(field.name, "Not verified", "GET pending | SET locked | ${field.reference}") {
-                        activeSheet = "b4772field:${field.id}"
-                        android.util.Log.i("AtomRemoteB4772", "SHEET_OPEN general_field=${field.id} noTX=true")
+            S02Group("COOLING", "Recorder controls") {
+                androidx.compose.runtime.key(
+                    bleAddress, linked, s05LiveGattAddress
+                ) {
+                    SettingsB48189CoolingRow(
+                        currentValue = b48195Cooling,
+                        currentBusy = b48195CoolingBusy,
+                        generalBusy = b48195GeneralBusy,
+                        canRead = {
+                            s05AddressMatch && !b12BatchRunning && !b48195GeneralBusy
+                        },
+                        requestGet = {
+                            s12RequestSettingsGet(0x04C9)
+                        },
+                        applySet = b481902CoolingApply,
+                        readEvents = s11ReadLiveGattEvents,
+                        freshEvents = { before ->
+                            b02EventDelta(
+                                before,
+                                s11ReadLiveGattEvents()
+                            )
+                        }
+                    ) { value, open ->
+                        S02RowItem(
+                            "Cooling Mode",
+                            value,
+                            "Auto / Low / Medium"
+                        ) { open() }
                     }
                 }
-                S02Notice("Auto / Low / Medium and On / Off are menu references, NOT current recorder GETs. No General SET will transmit in this UI phase.")
-            }
-            S02Group("GENERAL DIAGNOSTICS", "Each item has its own bottom sheet") {
-                b4753Catalog.filter { it.section == "General" && it.id in 49..53 }.forEach { field ->
-                    S02RowItem(field.name, "Not verified", "GET / SET mapping pending") {
-                        activeSheet = "b4772field:${field.id}"
-                        android.util.Log.i("AtomRemoteB4772", "SHEET_OPEN general_field=${field.id} noTX=true")
+                androidx.compose.runtime.key(
+                    bleAddress, linked, s05LiveGattAddress
+                ) {
+                    SettingsB48191PowerRow(
+                        control = 0,
+                        currentValue = b48195Turbo,
+                        currentBusy = b48195TurboBusy,
+                        generalBusy = b48195GeneralBusy,
+                        title = "Turbo Cool",
+                        canRead = {
+                            s05AddressMatch && !b12BatchRunning && !b48195GeneralBusy
+                        },
+                        verifiedUnit = linked && bleAddress.equals(
+                            "00:80:E1:26:7D:2C", ignoreCase = true
+                        ),
+                        execute = b48191PowerCall
+                    ) { value, open ->
+                        S02RowItem(
+                            "Turbo Cool", value, "On / Off"
+                        ) { open() }
                     }
+                }
+                androidx.compose.runtime.key(
+                    bleAddress, linked, s05LiveGattAddress
+                ) {
+                    SettingsB48191PowerRow(
+                        control = 1,
+                        currentValue = b48195Dim,
+                        currentBusy = b48195DimBusy,
+                        generalBusy = b48195GeneralBusy,
+                        title = "Dim Display",
+                        canRead = {
+                            s05AddressMatch && !b12BatchRunning && !b48195GeneralBusy
+                        },
+                        verifiedUnit = linked && bleAddress.equals(
+                            "00:80:E1:26:7D:2C", ignoreCase = true
+                        ),
+                        execute = b48191PowerCall
+                    ) { value, open ->
+                        S02RowItem(
+                            "Dim Display", value, "On / Off"
+                        ) { open() }
+                    }
+                }
+            }
+            S02Group("POWER", "Recorder controls") {
+                androidx.compose.runtime.key(bleAddress, linked, s05LiveGattAddress) {
+                    SettingsB481922PriorityCapture(
+                        canRead = { s05AddressMatch && !b12BatchRunning && !b48195GeneralBusy },
+                        requestGet = { cmd -> s12RequestSettingsGet(cmd) },
+                        readEvents = s11ReadLiveGattEvents,
+                        freshEvents = { before ->
+                            b02EventDelta(before, s11ReadLiveGattEvents())
+                        }
+                    ) { value, open ->
+                        S02RowItem("Power Priority Mode", value, "DC / Battery / Manual") { open() }
+                    }
+                }
+            }
+            S02Group("DISPLAY", "Recorder controls") {
+                S02RowItem("Overlay", when (b4837OverlayValue) {1 -> "ON"; 0 -> "OFF"; else -> "--"},
+                    if (b4837OverlayBusy) "Reading recorder" else "ON / OFF") {
+                    activeSheet = "b4836overlay"
                 }
             }
         }
     }
 
-    if (sheetKey != null) {
-        ModalBottomSheet(
-            onDismissRequest = { activeSheet = null },
-            containerColor = Color(0xFF071311),
-            contentColor = Color.White,
-            dragHandle = {
-                Box(
-                    Modifier.padding(top = 9.dp, bottom = 10.dp)
-                        .size(width = 55.dp, height = 5.dp)
-                        .background(Color(0xFF60777D), RoundedCornerShape(99.dp))
-                )
+    // B48.19F.1: shared operator-only clock Apply, exactly the original B48.19F
+    // sender/preflight. Date retains its working button, Time uses pinned footer.
+    val b4819f1ApplyClock: (String) -> Unit = { section ->
+        val isDateClock = section == "DATE"
+        val zone = java.time.ZoneId.systemDefault()
+            val latestRaw = b15Readbacks["dateTime"]
+            val latestAge = b453LastDateRxMs?.let {
+                android.os.SystemClock.elapsedRealtime() - it
             }
-        ) {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 690.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(start = 17.dp, end = 17.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(13.dp)
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        when (sheetKey) {
-                            "b4770info" -> "Device information"; "b47713clockmatch" -> "Match recorder screen time"; "b4770clock" -> "Legacy reference (hidden)"; "b4771datetime" -> "Date & Time · Full batch"; "b47712date" -> "Date · GET / SET / Verify"; "b47712time" -> "Time · GET / SET / Verify"; "b47712dateformat" -> "Date format · GET / SET status"; "b4770offset" -> "AirGlu Offset · Edit & Apply"; "b4753:Info" -> "23 Info fields"; "b4753:Date & Time" -> "8 Date & Time fields"
-                            "b4753:Timecode" -> "14 Timecode fields"; "b4753:General" -> "8 General fields"
-                            "date" -> "Date"; "time" -> "Time"; "dateformat" -> "Time format (24h / 12h)"; "timezone" -> "Time zone (recorder status)"; "clock" -> "App clock preview"; "tc" -> "Timecode Counter · GET / draft"; "source" -> "Timecode Source · GET / draft"
-                            "now" -> "Use phone time"; "tc" -> "Timecode"
-                            "source" -> "Timecode source"; "drop" -> "Dropframe"
-                            "offset" -> "Timecode offset"; "tcautorestart" -> "Auto Restart"
-                            "tchdmi" -> "HDMI Out Timecode"; "tcairgluo" -> "AirGlu Sync TC Offset"
-                            "recorder" -> "Recorder"
-                            "device" -> "Device information"; "app" -> "Application"
-                            "connections" -> "Wi-Fi & Ethernet"; "connectedapps" -> "Connected apps"
-                            "airglu" -> "AirGlu & synchronization"; "cooling" -> "Fan & cooling"
-                            "warnings" -> "Warnings & errors"; "activation" -> "Activated features"
-                            "storage" -> "Storage & recovery"; "advanced" -> "Advanced system"
-                            else -> b4753Catalog.firstOrNull { "b4772field:${it.id}" == sheetKey }?.name ?: "Factory reset"
-                        },
-                        modifier = Modifier.weight(1f), color = Color.White,
-                        fontWeight = FontWeight.Bold, fontSize = 19.sp
-                    )
-                    TextButton(onClick = { activeSheet = null }) {
-                        Text("CLOSE", color = S02Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
+            val draft = b4819fPrepareDirect(latestRaw, latestAge, zone, section,
+                b4808DateDraft, b4814SelectedTime(b4814PhoneLive,
+                    b4808Hour, b4808Minute, b4808Second))
+            val blocked = when {
+                !linked || !s05AddressMatch || !s10GetEnabled -> "Recorder disconnected"
+                b4820ClockApplyBusy -> "Previous Apply is still confirming recorder GET"
+                b4811Attempted -> "Previous clock Apply needs matching fresh GET. Tap REFRESH first"
+                b12BatchRunning || b4719Busy -> "Recorder is busy reading. Try again"
+                draft.rawTarget == null -> draft.status
+                else -> null
+            }
+            if (blocked != null) {
+                if (isDateClock) b4812DateStatus = blocked else b4812TimeStatus = blocked
+                android.util.Log.i("AtomRemoteB4819F",
+                    "CLOCK_APPLY_BLOCKED section=$section reason=$blocked noTX=true")
+            } else {
+                // A user tap is the ONLY sender entry point; the later effect sends GET only.
+                b4811Attempted = true
+                b4819f2ClockEverApplied = true
+                b4811TargetSent = null
+                b4811SentAt = null
+                b4812ApplySection = section
+                // Snapshot event history BEFORE the only operator-triggered SET.
+                // Its transport-delivery event gates the one automatic GET.
+                val beforeApplyEvents = s11ReadLiveGattEvents()
+                val admitted = b4811SendCombinedClockPilot(draft.rawTarget!!, latestRaw!!)
+                if (admitted) {
+                    b4811TargetSent = draft.rawTarget
+                    b4814ExpectedTimeOffset = draft.offsetSeconds
+                    b4811SentAt = android.os.SystemClock.elapsedRealtime()
+                    b4820ClockTransportBaseline = beforeApplyEvents
+                    b4820ClockApplySection = section
+                    b4820ClockApplyBusy = true
+                    b4820ClockRefreshEpoch += 1
+                } else {
+                    // A failed LOCAL admission never latches UI permanently.
+                    // GATT already rejected the candidate; no SET was reserved.
+                    b4811Attempted = false
                 }
-                // Technical method lists and B05 internal proof gates are kept out of
-                // the operator UI. The protocol evidence is retained in source/logs.
+                val message = if (admitted)
+                    "Applying... waiting for recorder delivery and one fresh GET"
+                else "Recorder did not accept the request. No verified change"
+                if (isDateClock) b4812DateStatus = message else b4812TimeStatus = message
+                b4811Result = message
+                android.util.Log.i("AtomRemoteB4819F",
+                    "CLOCK_DIRECT_APPLY section=$section reserved=$admitted " +
+                        "candidate=${draft.rawTarget} noRetry=true ack=UNVERIFIED")
+            }
+    }
 
-                when (sheetKey) {
+    // B48.20: A single post-SET readback cycle; NOT periodic polling and NOT
+    // another SET. Wait for actual PacketLink TRANSPORT DELIVERED before the GET.
+    // Delivery is not a firmware ACK; only matching typed GET can release lock.
+    LaunchedEffect(b4820ClockRefreshEpoch, bleAddress, linked, s05LiveGattAddress) {
+        if (b4820ClockRefreshEpoch == 0 || !b4820ClockApplyBusy) return@LaunchedEffect
+        val section = b4820ClockApplySection
+        val writeAt = b4811SentAt ?: run {
+            b4820ClockApplyBusy = false
+            return@LaunchedEffect
+        }
+        var previousEvents = b4820ClockTransportBaseline
+        var delivered = false
+        var failure: String? = null
+        for (poll in 1..60) { // 15 seconds max waiting for transport, no extra TX
+            kotlinx.coroutines.delay(250L)
+            if (!linked || !s05AddressMatch) {
+                failure = "Recorder disconnected during Apply"
+                break
+            }
+            val current = s11ReadLiveGattEvents()
+            val delta = b02EventDelta(previousEvents, current)
+            previousEvents = current
+            if (delta.any { it.contains("B4810 DATE_ATOMIC_CANCEL") ||
+                    it.contains("DATE_ATOMIC_BUFFER_RESULT buffered=false") }) {
+                failure = "Clock command not buffered; no change confirmed"
+                break
+            }
+            if (delta.any { it.contains("TRANSPORT DELIVERED label=B4810.DateSetTickPilot cmd=1208") ||
+                    (it.contains("TRANSPORT DELIVERED label=B4810.DateSetTickPilot") && it.contains("cmd=0x04B8")) }) {
+                delivered = true
+                break
+            }
+        }
+        if (!delivered) {
+            val status = failure ?: "Apply delivery not confirmed. Refresh manually; do not repeat SET"
+            if (section == "DATE") b4812DateStatus = status else b4812TimeStatus = status
+            b4820ClockApplyBusy = false
+            android.util.Log.w("AtomRemoteB4820", "CLOCK_AUTO_GET_BLOCKED section=$section delivered=false noAutoSet=true")
+            return@LaunchedEffect
+        }
+        // Let the verified GET pipeline finish any ongoing read without overlap.
+        for (poll in 1..25) {
+            if (!b12BatchRunning) break
+            kotlinx.coroutines.delay(200L)
+        }
+        if (b12BatchRunning || !linked || !s05AddressMatch) {
+            val status = "Recorder GET busy. Tap Refresh to confirm"
+            if (section == "DATE") b4812DateStatus = status else b4812TimeStatus = status
+            b4820ClockApplyBusy = false
+            return@LaunchedEffect
+        }
+        android.util.Log.i("AtomRemoteB4820", "CLOCK_AUTO_GET_ONCE section=$section source=0x04B9 afterTransport=true noAutoSet=true")
+        if (section == "DATE") b4812DateStatus = "Reading updated recorder date..."
+        else b4812TimeStatus = "Reading updated recorder time..."
+        b21RefreshTime() // one DateGet workflow, never 0x04B8 or a repeating timer
+        var gotNewRx = false
+        for (poll in 1..90) { // bounded 18-second GET/readback wait
+            kotlinx.coroutines.delay(200L)
+            if (!linked || !s05AddressMatch) break
+            val freshAt = b453LastDateRxMs
+            if (freshAt != null && freshAt > writeAt && b15Readbacks["dateTime"] != null) {
+                gotNewRx = true
+                // Existing B48.19F.2 effect performs strict time/offset/owner match.
+                // Allow Compose one recomposition to consume the typed new evidence.
+                for (settle in 1..8) {
+                    if (!b4811Attempted) break
+                    kotlinx.coroutines.delay(150L)
+                }
+                break
+            }
+        }
+        val confirmed = gotNewRx && !b4811Attempted
+        val status = when {
+            confirmed -> "Applied: fresh recorder GET confirmed"
+            gotNewRx -> "Recorder GET differs from selected value. Check recorder before next Apply"
+            else -> "Automatic GET did not return fresh data. Use Refresh manually"
+        }
+        if (section == "DATE") b4812DateStatus = status else b4812TimeStatus = status
+        b4820ClockApplyBusy = false
+        android.util.Log.i("AtomRemoteB4820", "CLOCK_AUTO_GET_FINISH section=$section fresh=$gotNewRx matched=$confirmed noRetry=true noAutoSet=true")
+    }
+
+    // B48.19F.2: REARM ONLY after a real, newer decoded 0x84B5 GET matches
+    // the last requested clock target. This effect cannot issue SET or auto GET.
+    // The user still controls every write by tapping Apply Date or Apply Time.
+    LaunchedEffect(b15Readbacks["dateTime"], b453LastDateRxMs,
+        b4811Attempted, b4811TargetSent, b4811SentAt,
+        bleAddress, linked, s05LiveGattAddress) {
+        if (!linked || !s05AddressMatch || !b4811Attempted) return@LaunchedEffect
+        val requested = b4811TargetSent ?: return@LaunchedEffect
+        val sentAt = b4811SentAt ?: return@LaunchedEffect
+        val rxAt = b453LastDateRxMs ?: return@LaunchedEffect
+        val typed = b15Readbacks["dateTime"] ?: return@LaunchedEffect
+        val offset = b4814ExpectedTimeOffset ?: return@LaunchedEffect
+        if (rxAt <= sentAt) return@LaunchedEffect
+        val released = b4819f2RearmClockAfterReadback(
+            requested, typed, sentAt, rxAt, offset)
+        if (released) {
+            b4811Attempted = false
+            val status = "Fresh recorder GET matches. Next Date/Time Apply available"
+            if (b4812ApplySection == "DATE") b4812DateStatus = status
+            else b4812TimeStatus = status
+            android.util.Log.i("AtomRemoteB4819F2",
+                "CLOCK_UI_REARM_PASS prior=${b4812ApplySection} noAutoSet=true")
+        }
+    }
+
+
+    // B48.25: User tap is the ONLY Source SET trigger. No LaunchedEffect sends SET.
+    // Source choice ID 3 is intentionally absent; verified values are 0,1,2,4,5.
+    val b4825SelectAndApply: (String, Int) -> Unit = { mode, selectedSource ->
+        val fromSource = b4714SelectedId(b44SourceEvidence)
+        val fromCounter = b4714TcGetSourceId(b4711LiveEvidence)
+        val fresh = b4824SourceFreshAtMs > 0L &&
+            android.os.SystemClock.elapsedRealtime() - b4824SourceFreshAtMs in 0L..30000L
+        val safe = linked && s05AddressMatch && s10GetEnabled &&
+            !b4824PilotAttempted && !b4824PilotBusy && !b4719Busy && !b12BatchRunning &&
+            fresh && fromSource in listOf(0, 1, 2, 4, 5) &&
+            fromCounter == fromSource && selectedSource in listOf(0, 1, 2, 4, 5) &&
+            selectedSource != fromSource
+        if (safe) {
+            val beforeEvents = s11ReadLiveGattEvents()
+            val admitted = b4824SendSourceSetPilot(
+                selectedSource, fromSource!!, fromSource!!, fromCounter!!, true)
+            b4824PilotAttempted = true // hold further taps until dual-GET success
+            if (admitted) {
+                b4753TcSourceDraft = mode
+                b48242SourceDraftEdited = true
+                b4824PilotTarget = selectedSource
+                b4824PilotBefore = fromSource
+                b4826SourceIntentAtMs = android.os.SystemClock.elapsedRealtime()
+                b4824PilotEventBaseline = beforeEvents
+                b4824PilotBusy = true
+                b4824PilotStatus = "Applying $mode... one SET, then automatic recorder GET"
+                b4824PilotEpoch += 1
+            } else {
+                b4824PilotStatus = "Source SET not reserved. NO TX. Reconnect before retry."
+            }
+            android.util.Log.i("AtomRemoteB4825", "SOURCE_AUTO_SELECT_TAP " +
+                "target=$selectedSource before=$fromSource reserved=$admitted " +
+                "NO_TX_YET=true ack=UNVERIFIED noAutoRetry=true")
+        } else {
+            b4824PilotStatus = when {
+                fromSource == selectedSource && fromCounter == selectedSource ->
+                    "Already selected on recorder; no SET needed"
+                b4824PilotBusy -> "Applying previous source; wait for readback"
+                !fresh -> "Source GET stale. Verify Source first; no SET sent"
+                else -> "Source GET busy/mismatched or previous attempt not verified. No SET sent"
+            }
+            android.util.Log.i("AtomRemoteB4825", "SOURCE_AUTO_SELECT_BLOCKED " +
+                "target=$selectedSource source=$fromSource counter=$fromCounter " +
+                "fresh=$fresh busy=$b4824PilotBusy attempted=$b4824PilotAttempted NO_TX=true")
+        }
+    }
+
+    // B48.38: Compose/JVM method-size repair. The original single bottom-sheet Column
+    // lambda exceeded 64 KiB after B48.37 (MethodTooLargeException). Split its
+    // mutually exclusive branches into small local composables. They close over the
+    // *existing* state and callbacks; this is a UI-only call graph change, not a
+    // new GET/SET wire path. Known sheet keys render exactly one branch as before.
+    @Composable
+    fun B4838SheetPart1() {
+        when (sheetKey) {
+                    "b4808date" -> {
+                        val zone = java.time.ZoneId.systemDefault()
+                        val phoneToday = java.time.LocalDate.now(zone)
+                        val wire = b15Readbacks["dateTime"]
+                        val age = b4762RxAgeMs
+                        val physical = runCatching {
+                            java.time.LocalDate.parse(b4808PhysicalDate.trim(),
+                                java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
+                        }.getOrNull()
+                        val delta = physical?.let {
+                            java.time.temporal.ChronoUnit.DAYS.between(it, b4808DateDraft)
+                        }
+                        val dateGate = b4807DateSetGate(wire, age, b4808PhysicalDate,
+                            b4808DateDraft.toString(), b4809PhysicalTime)
+                        val oneDayPilot = (delta == 1L || delta == -1L) && dateGate.allowed &&
+                            linked && s05AddressMatch && !b4806WaitActive && !b4806SenderCalled
+                        S02Info("Phone local date", phoneToday.toString())
+                        S02Info("Recorder Date GET (UTC-like)", wire ?: "Not received yet")
+                        S02Info("Selected date", b4808DateDraft.toString())
+                        S02Info("Timezone", "Automatic: ${zone.id} (phone)")
+                        Button(onClick = b37RefreshClock,
+                            enabled = linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning,
+                            modifier = Modifier.fillMaxWidth()) { Text("GET RECORDER DATE") }
+                        S02Notice("PREVIOUS (-) / NEXT (+): each tap adjusts ONLY one numeric field by 1. No recorder TX.")
+                        B4810NumberStepper("DAY", b4808DateDraft.dayOfMonth.toString().padStart(2, '0'),
+                            onPrevious = { b4808DateDraft = b4808DateDraft.minusDays(1)
+                                b4808DateStatus = "DAY -1 locally; NO TX" },
+                            onNext = { b4808DateDraft = b4808DateDraft.plusDays(1)
+                                b4808DateStatus = "DAY +1 locally; NO TX" })
+                        B4810NumberStepper("MONTH", b4808DateDraft.monthValue.toString().padStart(2, '0'),
+                            onPrevious = { b4808DateDraft = b4808DateDraft.minusMonths(1)
+                                b4808DateStatus = "MONTH -1 locally; NO TX" },
+                            onNext = { b4808DateDraft = b4808DateDraft.plusMonths(1)
+                                b4808DateStatus = "MONTH +1 locally; NO TX" })
+                        B4810NumberStepper("YEAR", b4808DateDraft.year.toString(),
+                            onPrevious = { b4808DateDraft = b4808DateDraft.minusYears(1)
+                                b4808DateStatus = "YEAR -1 locally; NO TX" },
+                            onNext = { b4808DateDraft = b4808DateDraft.plusYears(1)
+                                b4808DateStatus = "YEAR +1 locally; NO TX" })
+                        OutlinedButton(onClick = {
+                            b4808DateDraft = java.time.LocalDate.now(zone)
+                            b4808DateStatus = "Phone local date loaded; no TX"
+                        }, modifier = Modifier.fillMaxWidth()) { Text("USE PHONE DATE") }
+                        OutlinedButton(onClick = {
+                            val parsed = runCatching { java.time.LocalDate.parse(b4808PhysicalDate.trim()) }.getOrNull()
+                            if (parsed != null) {
+                                b4808DateDraft = parsed
+                                b4808DateStatus = "Physical Shogun date loaded as local draft; NO TX"
+                            } else b4808DateStatus = "Enter valid Shogun physical date (YYYY-MM-DD); NO TX"
+                        }, modifier = Modifier.fillMaxWidth()) { Text("USE PHYSICAL SHOGUN DATE AS DRAFT") }
+                        S02Info("Date draft status", b4808DateStatus)
+                        S02Notice("Day/month/year controls update a local draft only. " +
+                            "Month changes adjust invalid month-end days automatically. " +
+                            "Unverified arbitrary DateSet cannot be transmitted.")
+                        androidx.compose.material3.OutlinedTextField(
+                            value = b4808PhysicalDate,
+                            onValueChange = { b4808PhysicalDate = it.take(10); b4808DateStatus = "Physical date edited; no TX" },
+                            label = { Text("Physical Shogun date, YYYY-MM-DD (test only)") },
+                            modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        androidx.compose.material3.OutlinedTextField(
+                            value = b4809PhysicalTime,
+                            onValueChange = { b4809PhysicalTime = it.take(8)
+                                b4808DateStatus = "Physical time edited; no TX" },
+                            label = { Text("Physical Shogun time, HH:mm:ss (one-day recovery)") },
+                            modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        S02Info("One-day experimental SET gate", dateGate.explanation)
+                        S02Info("DateSet wire status", "0x04B8 candidate; recorder ACK unverified")
+                        OutlinedButton(onClick = {
+                            b4775ScreenDate = b4808PhysicalDate
+                            b4775DayDirection = if (delta == 1L) 1 else -1
+                            b4771IdleConsent = false
+                            b4771ArmedUtc = null
+                            activeSheet = "b47712date"
+                            android.util.Log.i("AtomRemoteB4809", "DATE_ONE_DAY_PREFLIGHT target=$b4808DateDraft " +
+                                "skewSec=${dateGate.clockDeltaSeconds} allowed=${dateGate.allowed} " +
+                                "physicalTimeEntered=${b4809PhysicalTime.isNotBlank()} noTX=true")
+                            android.util.Log.i("AtomRemoteB4808", "DATE_PILOT_NAVIGATE target=$b4808DateDraft noTX=true")
+                        }, enabled = oneDayPilot, modifier = Modifier.fillMaxWidth()) {
+                            Text("OPEN GUARDED ONE-DAY DATE SET TEST")
+                        }
+                        S02Notice("Easy test: GET RECORDER DATE, enter physical Shogun date/time, " +
+                            "USE PHYSICAL DATE AS DRAFT, tap a single DAY +/- once, then open pilot. " +
+                            "Consent, ARM and CONFIRM ONCE are still required. " +
+                            "Pilot link only works for +/-1 day and a fresh, matching " +
+                            "recorder clock. Opening it does not send SET. Month/year and " +
+                            "general date SET require verified protocol and physical readback.")
+                    }
+                    "b4808time" -> {
+                        val zone = java.time.ZoneId.systemDefault()
+                        val shownFormat = b16Format?.second
+                        val timeDraft = java.time.LocalTime.of(b4808Hour, b4808Minute, b4808Second)
+                        val pattern = if (shownFormat == 1) "hh:mm:ss a" else "HH:mm:ss"
+                        val timeLabel = timeDraft.format(DateTimeFormatter.ofPattern(pattern, java.util.Locale.US))
+                        val wire = b15Readbacks["dateTime"]
+                        val recorderLocal = b4762ProjectReferenceClock(wire, zone.id,
+                            shownFormat, b4762RxAgeMs)
+                        S02Info("Phone local time", java.time.LocalTime.now(zone).format(
+                            DateTimeFormatter.ofPattern(pattern, java.util.Locale.US)))
+                        S02Info("Recorder GET (provisional local)", recorderLocal ?: "No fresh recorder GET")
+                        S02Info("Selected time", timeLabel)
+                        S02Info("Time zone", "Automatic: ${zone.id} (phone)")
+                        Button(onClick = b37RefreshClock,
+                            enabled = linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning,
+                            modifier = Modifier.fillMaxWidth()) { Text("GET RECORDER TIME") }
+                        S02Notice("PREVIOUS (-) / NEXT (+): each tap adjusts only HH, MIN or SEC by 1. No recorder SET.")
+                        val hourValue = if (shownFormat == 1) {
+                            (((b4808Hour + 11) % 12) + 1).toString().padStart(2, '0') +
+                                if (b4808Hour < 12) " AM" else " PM"
+                        } else b4808Hour.toString().padStart(2, '0')
+                        B4810NumberStepper("HH", hourValue,
+                            onPrevious = { b4808Hour = (b4808Hour + 23) % 24
+                                b4808TimeStatus = "HOUR -1 locally; NO TX" },
+                            onNext = { b4808Hour = (b4808Hour + 1) % 24
+                                b4808TimeStatus = "HOUR +1 locally; NO TX" })
+                        B4810NumberStepper("MIN", b4808Minute.toString().padStart(2, '0'),
+                            onPrevious = { b4808Minute = (b4808Minute + 59) % 60
+                                b4808TimeStatus = "MIN -1 locally; NO TX" },
+                            onNext = { b4808Minute = (b4808Minute + 1) % 60
+                                b4808TimeStatus = "MIN +1 locally; NO TX" })
+                        B4810NumberStepper("SEC", b4808Second.toString().padStart(2, '0'),
+                            onPrevious = { b4808Second = (b4808Second + 59) % 60
+                                b4808TimeStatus = "SEC -1 locally; NO TX" },
+                            onNext = { b4808Second = (b4808Second + 1) % 60
+                                b4808TimeStatus = "SEC +1 locally; NO TX" })
+                        OutlinedButton(onClick = {
+                            val now = java.time.LocalTime.now(zone)
+                            b4808Hour = now.hour
+                            b4808Minute = now.minute
+                            b4808Second = now.second
+                            b4808TimeStatus = "Phone local time loaded; no TX"
+                        }, modifier = Modifier.fillMaxWidth()) { Text("USE PHONE TIME") }
+                        S02Info("Time draft status", b4808TimeStatus)
+                        S02Info("Time SET", "LOCKED: exact DateSet serializer and hardware ACK not verified")
+                        S02Notice("The controls edit hours/minutes/seconds only. They do not " +
+                            "change the date or recorder time. Use the recorder's physical menu " +
+                            "for time adjustment until the separate Time SET command is proven.")
+                    }
+                    "b4808format" -> {
+                        val getFormat = b16Format?.second
+                        S02Info("Recorder format GET", when (getFormat) {
+                            0 -> "24-hour (GET verified)"; 1 -> "12-hour (GET verified)"
+                            else -> "Unknown: refresh GET"
+                        })
+                        Button(onClick = b37RefreshClock,
+                            enabled = linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning,
+                            modifier = Modifier.fillMaxWidth()) { Text("GET 12H / 24H FORMAT") }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                b4808FormatDraft = 0
+                                b4808FormatStatus = "24-hour selected locally; no TX"
+                            }, modifier = Modifier.weight(1f)) {
+                                Text(if (b4808FormatDraft == 0) "24H SELECTED" else "24 HOUR")
+                            }
+                            OutlinedButton(onClick = {
+                                b4808FormatDraft = 1
+                                b4808FormatStatus = "12-hour selected locally; no TX"
+                            }, modifier = Modifier.weight(1f)) {
+                                Text(if (b4808FormatDraft == 1) "12H SELECTED" else "12 HOUR")
+                            }
+                        }
+                        S02Info("Selected format draft", when (b4808FormatDraft) {
+                            0 -> "24-hour"; 1 -> "12-hour"; else -> "Choose a format"
+                        })
+                        S02Info("Format draft status", b4808FormatStatus)
+                        S02Info("Format SET", "LOCKED: 12/24 SET opcode, encoder and recorder ACK unverified")
+                        S02Notice("Changing the draft never overwrites the verified " +
+                            "recorder format GET or sends a command. A physical format change " +
+                            "can be checked using GET above; SET needs its own hardware proof.")
+                    }
+                    "b4818date", "b4818time" -> {
+                        // B48.19F FINAL UI: a normal editor with one direct Apply.
+                        // Strict GET age, clock offset, transport and one-shot gates
+                        // remain active. No physical input, debug preflight or switches.
+                        val isDate = sheetKey == "b4818date"
+                        val section = if (isDate) "DATE" else "TIME"
+                        val zone = java.time.ZoneId.systemDefault()
+                        val raw = b15Readbacks["dateTime"]
+                        val age = b453LastDateRxMs?.let {
+                            android.os.SystemClock.elapsedRealtime() - it
+                        }
+                        val local = b4819fRecorderLocal(raw, age, zone)
+                        val fmt = DateTimeFormatter.ofPattern(
+                            if (b16Format?.second == 1) "hh:mm:ss a" else "HH:mm:ss",
+                            java.util.Locale.US)
+                        val pickedTime = b4814SelectedTime(b4814PhoneLive,
+                            b4808Hour, b4808Minute, b4808Second)
+                        val lastStatus = if (isDate) b4812DateStatus else b4812TimeStatus
+                        val requestedAt = b4811SentAt
+                        val expected = b4811TargetSent?.let { target ->
+                            runCatching { LocalDateTime.parse(target,
+                                DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US)) }
+                                .getOrNull()?.minusSeconds(b4814ExpectedTimeOffset ?: 0L)
+                        }?.plusSeconds(if (requestedAt != null)
+                            ((android.os.SystemClock.elapsedRealtime() - requestedAt).coerceAtLeast(0L)) / 1000L
+                        else 0L)
+                        val postRx = requestedAt != null && b453LastDateRxMs != null &&
+                            b453LastDateRxMs!! > requestedAt
+                        val postMatches = postRx && expected != null && raw != null &&
+                            runCatching {
+                                kotlin.math.abs(java.time.Duration.between(
+                                    expected, LocalDateTime.parse(raw,
+                                        DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.US))
+                                ).seconds) <= 15L
+                            }.getOrDefault(false)
+
+                        S02Info("Recorder (local view)", if (isDate)
+                            local?.toLocalDate()?.toString() ?: "Refresh recorder"
+                            else local?.toLocalTime()?.format(fmt) ?: "Refresh recorder")
+                        if (isDate) {
+                            S02Info("Selected date", b4808DateDraft.toString())
+                            B4810NumberStepper("DAY", b4808DateDraft.dayOfMonth.toString().padStart(2, '0'),
+                                { b4808DateDraft = b4808DateDraft.minusDays(1) },
+                                { b4808DateDraft = b4808DateDraft.plusDays(1) })
+                            B4810NumberStepper("MONTH", b4808DateDraft.monthValue.toString().padStart(2, '0'),
+                                { b4808DateDraft = b4808DateDraft.minusMonths(1) },
+                                { b4808DateDraft = b4808DateDraft.plusMonths(1) })
+                            B4810NumberStepper("YEAR", b4808DateDraft.year.toString(),
+                                { b4808DateDraft = b4808DateDraft.minusYears(1) },
+                                { b4808DateDraft = b4808DateDraft.plusYears(1) })
+                            OutlinedButton(onClick = {
+                                b4808DateDraft = java.time.LocalDate.now(zone)
+                                b4812DateStatus = "Phone date selected"
+                            }, modifier = Modifier.fillMaxWidth()) { Text("USE PHONE DATE") }
+                        } else {
+                            S02Info("Selected time", pickedTime.format(fmt))
+                            val hrShown = if (b16Format?.second == 1) {
+                                val h = pickedTime.hour % 12; if (h == 0) 12 else h
+                            } else pickedTime.hour
+                            val meridiem = if (b16Format?.second == 1)
+                                if (pickedTime.hour < 12) " AM" else " PM" else ""
+                            val setTimeDraft: (java.time.LocalTime) -> Unit = { value ->
+                                b4808Hour = value.hour
+                                b4808Minute = value.minute
+                                b4808Second = value.second
+                                b4814PhoneLive = false
+                            }
+                            B4810NumberStepper("HOUR", hrShown.toString().padStart(2, '0') + meridiem,
+                                { setTimeDraft(pickedTime.minusHours(1)) },
+                                { setTimeDraft(pickedTime.plusHours(1)) })
+                            B4810NumberStepper("MIN", pickedTime.minute.toString().padStart(2, '0'),
+                                { setTimeDraft(pickedTime.minusMinutes(1)) },
+                                { setTimeDraft(pickedTime.plusMinutes(1)) })
+                            B4810NumberStepper("SEC", pickedTime.second.toString().padStart(2, '0'),
+                                { setTimeDraft(pickedTime.minusSeconds(1)) },
+                                { setTimeDraft(pickedTime.plusSeconds(1)) })
+                            if (b16Format?.second == 1) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf("AM", "PM").forEach { choice ->
+                                        OutlinedButton(onClick = {
+                                            setTimeDraft(pickedTime.withHour(
+                                                pickedTime.hour % 12 + if (choice == "PM") 12 else 0))
+                                        }, modifier = Modifier.weight(1f)) {
+                                            Text(if ((pickedTime.hour < 12) == (choice == "AM"))
+                                                "$choice ✓" else choice)
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedButton(onClick = {
+                                val now = java.time.LocalTime.now(zone)
+                                b4808Hour = now.hour; b4808Minute = now.minute; b4808Second = now.second
+                                b4814PhoneLive = true
+                                b4812TimeStatus = "Phone local time selected"
+                            }, modifier = Modifier.fillMaxWidth()) { Text("USE PHONE TIME") }
+                        }
+                        // Date Apply stays in its original scroll position, unchanged
+                        // in eligibility or payload. Time Apply is always pinned below.
+                        if (isDate) {
+                            Button(onClick = { b4819f1ApplyClock("DATE") },
+                                enabled = linked && s05AddressMatch && s10GetEnabled &&
+                                    !b12BatchRunning && !b4719Busy && !b4820ClockApplyBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = S02Cyan,
+                                    contentColor = Color(0xFF062123))) {
+                                if (b4820ClockApplyBusy && b4820ClockApplySection == "DATE") {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp, color = Color(0xFF062123))
+                                    Spacer(Modifier.width(7.dp))
+                                }
+                                Text(if (b4820ClockApplyBusy && b4820ClockApplySection == "DATE")
+                                    "APPLYING DATE..." else "APPLY DATE")
+                            }
+                        }
+                        if (lastStatus != "Not applied") S02Info("Status", lastStatus)
+                        if (requestedAt != null && b4812ApplySection == section) {
+                            S02Info("Recorder readback", when {
+                                !postRx -> if (b4820ClockApplyBusy) "Checking recorder..." else "Use Refresh if no GET returned"
+                                postMatches -> "GET matched selected value"
+                                else -> "GET mismatch. Check recorder clock"
+                            })
+                        }
+                        // B48.20: a single automatic DateGet follows confirmed
+                        // transport delivery; REFRESH remains an optional fallback.
+                        if (isDate) {
+                            OutlinedButton(onClick = { b37RefreshClock() },
+                                enabled = linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning,
+                                modifier = Modifier.fillMaxWidth()) { Text("REFRESH") }
+                        }
+                    }
+                    // B48.33 full editor: explicit Apply uses existing guarded counter SET.
+                    // Source-specific eligibility requires matching selected-source and counter GETs.
+            else -> Unit
+        }
+    }
+
+    @Composable
+    fun B4838SheetPart2() {
+        when (sheetKey) {
+                    "b4819counter" -> {
+                        val fields = b4715TimecodeFields(b4711LiveEvidence)
+                        val sourceGet = b4714SelectedId(b44SourceEvidence)
+                        val counterSource = b4714TcGetSourceId(b4711LiveEvidence)
+                        val verifiedSource = sourceGet?.takeIf { counterSource != null && it == counterSource }
+                        // B48.29.4: mirror the Shogun physical counter editor.
+                        // 0 Record Run and 1 Auto Restart are editable. 2/4/5
+                        // remain GET-only even though Source selection still works.
+                        val canDraft = verifiedSource in listOf(0, 1)
+                        S02Info("Source", verifiedSource?.let { b4714SourceName(it) }
+                            ?: "Reading recorder...")
+                        S02Info("Counter", if (fields != null)
+                            s02Tc((fields[1] ?: 0L).toInt(), (fields[2] ?: 0L).toInt(),
+                                (fields[3] ?: 0L).toInt(), (fields[4] ?: 0L).toInt())
+                            else "Reading recorder...")
+                        OutlinedButton(onClick = {
+                            b4830CounterSeedSinceMs = android.os.SystemClock.elapsedRealtime()
+                            b4830CounterSeedPending = true
+                            b4828DraftBaseline = emptyMap()
+                            b4829DraftSourceId = -1
+                            b4721RefreshRequests.trySend(Unit)
+                        }, enabled = linked && s05AddressMatch && s10GetEnabled &&
+                            !b4719Busy && !b12BatchRunning && !b4828Busy &&
+                            !b48281PreflightBusy, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (b4719Busy || b4830CounterSeedPending)
+                                "READING RECORDER..." else "REFRESH COUNTER")
+                        }
+                        if (canDraft && fields != null) {
+                            val counterReady = b4828DraftBaseline.keys.containsAll((1..6).toList()) &&
+                                b4829DraftSourceId == verifiedSource && !b4828Attempted &&
+                                !b48281PreflightBusy && !b4828Busy
+                            if (!counterReady && (b4830CounterSeedPending || b4719Busy)) {
+                                Text("Loading current values...", color = S02Muted, fontSize = 12.sp)
+                            }
+                            S02Stepper("HH", tcHour, "00 to 23",
+                                { if (counterReady) tcHour = (tcHour - 1).coerceAtLeast(0) },
+                                { if (counterReady) tcHour = (tcHour + 1).coerceAtMost(23) },
+                                enabled = counterReady)
+                            S02Stepper("MIN", tcMinute, "00 to 59",
+                                { if (counterReady) tcMinute = (tcMinute - 1).coerceAtLeast(0) },
+                                { if (counterReady) tcMinute = (tcMinute + 1).coerceAtMost(59) },
+                                enabled = counterReady)
+                            S02Stepper("SEC", tcSecond, "00 to 59",
+                                { if (counterReady) tcSecond = (tcSecond - 1).coerceAtLeast(0) },
+                                { if (counterReady) tcSecond = (tcSecond + 1).coerceAtMost(59) },
+                                enabled = counterReady)
+                            // Direct position controls: select any HH/MM/SS, then one Apply.
+                            // Stepper buttons remain for fine +/- adjustments.
+                            Text("Set HH", color = S02Muted, fontSize = 11.sp)
+                            Slider(value = tcHour.toFloat(),
+                                onValueChange = { if (counterReady) tcHour = it.roundToInt().coerceIn(0, 23) },
+                                valueRange = 0f..23f, steps = 22,
+                                enabled = counterReady, modifier = Modifier.fillMaxWidth())
+                            Text("Set MM", color = S02Muted, fontSize = 11.sp)
+                            Slider(value = tcMinute.toFloat(),
+                                onValueChange = { if (counterReady) tcMinute = it.roundToInt().coerceIn(0, 59) },
+                                valueRange = 0f..59f, steps = 58,
+                                enabled = counterReady, modifier = Modifier.fillMaxWidth())
+                            Text("Set SS", color = S02Muted, fontSize = 11.sp)
+                            Slider(value = tcSecond.toFloat(),
+                                onValueChange = { if (counterReady) tcSecond = it.roundToInt().coerceIn(0, 59) },
+                                valueRange = 0f..59f, steps = 58,
+                                enabled = counterReady, modifier = Modifier.fillMaxWidth())
+                            Text("Selected: " + s02Tc(tcHour, tcMinute, tcSecond, tcFrame),
+                                color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            // B48.29.4: no redundant preview button in final editor.
+                            // A deliberate Apply always performs a new Source+Counter GET.
+                            if (verifiedSource in listOf(0, 1)) {
+                                val baseValid = b4828DraftBaseline.keys.containsAll((1..6).toList()) &&
+                                    b4829DraftSourceId == verifiedSource &&
+                                    (5..6).all { fields[it] == b4828DraftBaseline[it] } &&
+                                    (verifiedSource != 0 || (1..6).all { fields[it] == b4828DraftBaseline[it] })
+                                val rawValid = fields[1] in 0L..23L && fields[2] in 0L..59L &&
+                                    fields[3] in 0L..59L && fields[4] in 0L..59L &&
+                                    fields[5] in 0L..1L && fields[6] == verifiedSource?.toLong()
+                                val deltaH = tcHour - (b4828DraftBaseline[1] ?: -500L).toInt()
+                                val deltaM = tcMinute - (b4828DraftBaseline[2] ?: -500L).toInt()
+                                val deltaS = tcSecond - (b4828DraftBaseline[3] ?: -500L).toInt()
+                                val deltas = listOf(deltaH, deltaM, deltaS)
+                                val changedCounter = deltas.any { it != 0 }
+                                // No pre-GET time window here: the Apply handler acquires a NEW
+                                // typed Source + Timecode GET and validates the loaded baseline.
+                                val canApply = rawValid && baseValid && changedCounter &&
+                                    verifiedSource in listOf(0, 1) &&
+                                    linked && s05AddressMatch && s10GetEnabled &&
+                                    !b48281PreflightBusy && !b4828Attempted && !b4828Busy &&
+                                    !b4827Attempted && !b4827Busy &&
+                                    !b4824PilotBusy && !b4824PilotAttempted && !b12BatchRunning
+                                Text(when {
+                                    b48281PreflightBusy || b4828Busy -> "Applying and checking recorder..."
+                                    b4828Attempted -> "Previous change not verified. Refresh or reconnect before retry."
+                                    !baseValid -> "Load current counter with Refresh"
+                                    !changedCounter -> "Choose any HH/MM/SS value, then Apply"
+                                    else -> "Ready to apply"
+                                }, color = S02Muted, fontSize = 12.sp)
+                                if (verifiedSource == 1) {
+                                    Text("Only apply while recorder is idle and not actively syncing.",
+                                        color = S02Muted, fontSize = 11.sp)
+                                }
+                                Button(onClick = {
+                                    // Explicit Apply tap replaces the extra Auto Restart switch.
+                                    // Existing GET preflight and transport gates still protect SET.
+                                    if (verifiedSource == 1) b4829ExternalConsent = true
+                                    // This is a DELIBERATE hardware operation, never a passive draft preview.
+                                    // An out-of-date source read cannot send: coroutine revalidates from GET.
+                                    b4829PreflightSourceId = verifiedSource ?: -1
+                                    b48281PreflightBefore = b4828DraftBaseline.toMap()
+                                    b48281PreflightTarget = b4828DraftBaseline.toMutableMap().apply {
+                                        this[1] = tcHour.toLong()
+                                        this[2] = tcMinute.toLong()
+                                        this[3] = tcSecond.toLong()
+                                    }
+                                    b48281PreflightBusy = true
+                                    b4828Status = "Verifying recorder and applying counter..."
+                                    android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_APPLY_TAP " +
+                                        "draft=$tcHour:$tcMinute:$tcSecond source=$verifiedSource preflightOnly=true")
+                                    b48281PreflightEpoch += 1
+                                }, enabled = canApply, modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (b48281PreflightBusy || b4828Busy) "APPLYING / VERIFYING..."
+                                        else "APPLY COUNTER")
+                                }
+                                if (b4828Status.isNotBlank() &&
+                                    b4828Status != "Not attempted") {
+                                    Text(b4828Status, color = S02Muted, fontSize = 11.sp,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (b48293MismatchSourceId in listOf(0, 1) && b4828Attempted) {
+                                    Text("Previous edit not confirmed. Switch to a different editable " +
+                                        "source to recover with a fresh read.", color = S02Muted,
+                                        fontSize = 11.sp)
+                                    OutlinedButton(onClick = {
+                                        b48293RecoveryBusy = true
+                                        b4828Status = "Reading fresh Source + Counter to unlock the different mode..."
+                                        b48293RecoveryEpoch += 1
+                                    }, enabled = linked && s05AddressMatch && s10GetEnabled &&
+                                        verifiedSource in listOf(0, 1) &&
+                                        verifiedSource != b48293MismatchSourceId &&
+                                        !b48293RecoveryBusy && !b4828Busy &&
+                                        !b48281PreflightBusy && !b4824PilotBusy && !b4719Busy &&
+                                        !b12BatchRunning, modifier = Modifier.fillMaxWidth()) {
+                                        Text(if (b48293RecoveryBusy) "READING NEW SOURCE..."
+                                            else "REFRESH DIFFERENT SOURCE")
+                                    }
+                                }
+                            }
+                        } else if (fields != null && verifiedSource in listOf(2, 4, 5)) {
+                            // Read-only mode by design, not a failed/greyed Apply state.
+                            Text("Counter follows the selected source (read-only)",
+                                color = S02Muted, fontSize = 12.sp)
+                            S02Stepper("HH", (fields[1] ?: 0L).toInt(), "Recorder value",
+                                {}, {}, enabled = false)
+                            S02Stepper("MIN", (fields[2] ?: 0L).toInt(), "Recorder value",
+                                {}, {}, enabled = false)
+                            S02Stepper("SEC", (fields[3] ?: 0L).toInt(), "Recorder value",
+                                {}, {}, enabled = false)
+                            Text("Frames: " + (fields[4] ?: 0L).toString().padStart(2, '0'),
+                                color = S02Muted, fontSize = 12.sp)
+                        } else {
+                            Text("Waiting for matching Source and Counter readback...",
+                                color = S02Muted, fontSize = 12.sp)
+                        }
+                        // B48.31: no second operator action after a successful fresh GET.
+                    }
+                    "b4819source" -> {
+                        // B48.25: any enabled selection immediately reserves one Source SET;
+                        // no secondary Apply or confirmation. Fresh dual GET is mandatory.
+                        val selectedId = b4714SelectedId(b44SourceEvidence)
+                        val counterId = b4714TcGetSourceId(b4711LiveEvidence)
+                        val liveId = selectedId?.takeIf { counterId != null && counterId == it }
+                        S02Info("Current source", liveId?.let { b4714SourceName(it) }
+                            ?: "Reading recorder...")
+                        if (b4824PilotBusy) {
+                            Text("Applying " + b4753TcSourceDraft + "...",
+                                color = S02Muted, fontSize = 12.sp)
+                        }
+                        val freshSelection = b4824SourceFreshAtMs > 0L &&
+                            android.os.SystemClock.elapsedRealtime() - b4824SourceFreshAtMs in 0L..30000L
+                        val selectionEnabled = linked && s05AddressMatch && s10GetEnabled &&
+                            freshSelection && liveId != null && !b4824PilotBusy &&
+                            !b4824PilotAttempted && !b4719Busy && !b12BatchRunning
+                        listOf("Record Run" to 0, "Auto Restart" to 1,
+                            "Time of Day" to 2, "HDMI" to 4, "AirGlu SYNC" to 5).forEach { (mode, id) ->
+                            B48179SettingsOption(mode, id == liveId, selectionEnabled && id != liveId,
+                                b4824PilotBusy && b4824PilotTarget == id) { b4825SelectAndApply(mode, id) }
+                        }
+                        OutlinedButton(onClick = { b4721RefreshRequests.trySend(Unit) },
+                            enabled = linked && s05AddressMatch && s10GetEnabled &&
+                                !b4719Busy && !b12BatchRunning && !b4824PilotBusy,
+                            modifier = Modifier.fillMaxWidth()) {
+                            Text(if (b4719Busy) "REFRESHING..." else "REFRESH SOURCE")
+                        }
+                        if (b4824PilotBusy || b4824PilotStatus.contains("mismatch", true) ||
+                            b4824PilotStatus.contains("not", true) ||
+                            b4824PilotStatus.contains("failed", true)) {
+                            Text(b4824PilotStatus, color = S02Muted, fontSize = 11.sp,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    "b4819offset" -> {
+                        // B48.34: clean AirGlu 0..20 editor; one Apply initiates a
+                        // fresh GET preflight then at most one serialized Offset TX.
+                        // NEXT Apply is rearmed only by matching 0x844F readback.
+                        val sourceId = b4714SelectedId(b44SourceEvidence)
+                        val tcSourceId = b4714TcGetSourceId(b4711LiveEvidence)
+                        val isAirGlu = sourceId == 5 && tcSourceId == 5
+                        val current = if (isAirGlu)
+                            b4715DecodeWire(b4711OffsetEvidence, "0x844F")
+                                ?.takeIf { it.keys == setOf(1) }?.get(1)?.toInt()
+                                ?.takeIf { it in 0..20 }
+                        else null
+                        val fresh = current != null && b4767TripleGetAtMs > 0L &&
+                            android.os.SystemClock.elapsedRealtime() - b4767TripleGetAtMs in 0L..60000L
+                        val pending = b4768PendingTarget in 0..20 ||
+                            b48334OffsetAwaitTarget in 0..20
+                        val busy = b4786PrepareTarget != null || b4719Busy || b12BatchRunning || pending
+                        val editable = isAirGlu && current != null && fresh && !busy &&
+                            !b4832OffsetPilotUsed && linked && s05AddressMatch && s10GetEnabled
+                        val canApply = editable && b4769DraftOffset in 0..20 &&
+                            b4769DraftOffset != current
+
+                        S02Info("Source", if (isAirGlu) "AirGlu SYNC" else "Select AirGlu SYNC")
+                        S02Info("Current offset", current?.toString() ?: "Reading recorder...")
+                        Text("Set offset", color = S02Muted, fontSize = 12.sp)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedButton(onClick = {
+                                b4769DraftOffset = (b4769DraftOffset - 1).coerceAtLeast(0)
+                                b4769DraftDirty = true
+                            }, enabled = editable && b4769DraftOffset > 0,
+                                modifier = Modifier.weight(1f)) { Text("−", fontSize = 22.sp) }
+                            Text("${b4769DraftOffset}", color = S02Cyan, fontSize = 30.sp,
+                                fontWeight = FontWeight.Bold)
+                            OutlinedButton(onClick = {
+                                b4769DraftOffset = (b4769DraftOffset + 1).coerceAtMost(20)
+                                b4769DraftDirty = true
+                            }, enabled = editable && b4769DraftOffset < 20,
+                                modifier = Modifier.weight(1f)) { Text("+", fontSize = 22.sp) }
+                        }
+                        Slider(value = b4769DraftOffset.toFloat(),
+                            onValueChange = {
+                                if (editable) {
+                                    b4769DraftOffset = it.roundToInt().coerceIn(0, 20)
+                                    b4769DraftDirty = true
+                                }
+                            }, valueRange = 0f..20f, steps = 19,
+                            enabled = editable, modifier = Modifier.fillMaxWidth())
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("0", color = S02Muted, fontSize = 11.sp)
+                            Text("20", color = S02Muted, fontSize = 11.sp)
+                        }
+                        Button(onClick = {
+                            if (canApply) {
+                                b4786PrepareTarget = b4769DraftOffset
+                                b4786PrepareStartMs = android.os.SystemClock.elapsedRealtime()
+                                b4785UiStatus = "Checking fresh recorder Offset before Apply..."
+                                val accepted = b4721RefreshRequests.trySend(Unit).isSuccess
+                                if (!accepted) {
+                                    b4786PrepareTarget = null
+                                    b4785UiStatus = "Refresh busy; no Offset SET sent."
+                                }
+                                android.util.Log.i("AtomRemoteB4834", "OFFSET_APPLY_TAP " +
+                                    "before=$current target=$b4769DraftOffset getRequested=$accepted NO_TX=true")
+                            }
+                        }, enabled = canApply, modifier = Modifier.fillMaxWidth()) {
+                            if (busy) CircularProgressIndicator(modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp, color = Color.White)
+                            Text(if (busy) "  APPLYING..." else "APPLY OFFSET")
+                        }
+                        OutlinedButton(onClick = { b4721RefreshRequests.trySend(Unit) },
+                            enabled = linked && s05AddressMatch && s10GetEnabled && !busy,
+                            modifier = Modifier.fillMaxWidth()) {
+                            Text("REFRESH")
+                        }
+                        val status = when {
+                            pending -> "Updating recorder; waiting for fresh GET..."
+                            b4786PrepareTarget != null -> "Verifying source and offset..."
+                            b4832OffsetPilotUsed -> "SET outcome unverified. Check recorder; no automatic retry."
+                            b4768PostGetMatched -> "Recorder confirmed. Ready for next value."
+                            current == null -> "Waiting for AirGlu Offset GET."
+                            !fresh -> "Refresh Offset to enable Apply."
+                            !isAirGlu -> "Available only with AirGlu SYNC."
+                            else -> "Choose any value from 0 to 20."
+                        }
+                        Text(status, color = S02Muted, fontSize = 12.sp)
+                        if (b4832OffsetPilotUsed && !pending && !b4768PostGetMatched) {
+                            Text(b4785UiStatus, color = S02Muted, fontSize = 11.sp)
+                        }
+                    }
+            else -> Unit
+        }
+    }
+
+    @Composable
+    fun B4838SheetPart3() {
+        when (sheetKey) {
+                    "b4819drop" -> {
+                        B48352DropFrameSheet(
+                            bleAddress = bleAddress,
+                            linked = linked,
+                            liveGattAddress = s05LiveGattAddress,
+                            addressMatched = s05AddressMatch,
+                            getEnabled = s10GetEnabled,
+                            batchBusy = b12BatchRunning,
+                            getBusy = b4719Busy,
+                            counterBusy = b4828Busy,
+                            counterPreflightBusy = b48281PreflightBusy,
+                            sourceBusy = b4824PilotBusy,
+                            lastSourceFreshMs = b4824SourceFreshAtMs,
+                            sourceEvidence = b44SourceEvidence,
+                            counterEvidence = b4711LiveEvidence,
+                            alreadyAttempted = b4835DropAttempted,
+                            markAttempted = { b4835DropAttempted = true },
+                            clearAttempted = { b4835DropAttempted = false },
+                            rearmAfterFreshGet = b4836RearmDropFrameAfterReadback,
+                            requestFreshGet = { b4721RefreshRequests.trySend(Unit).isSuccess },
+                            readGattEvents = s11ReadLiveGattEvents,
+                            sendSetOnce = b4835SendDropFramePilot
+                        )
+                    }
+                    "b4801timecode" -> {
+                        val fields = b4715TimecodeFields(b4711LiveEvidence)
+                        val counter = if (fields == null) "Not available" else
+                            b4720SecondsOnly(b4711LiveEvidence, 0L, false)
+                        val sourceId = b4714SelectedId(b44SourceEvidence)
+                            ?: b4714TcGetSourceId(b4711LiveEvidence)
+                        val offset = b4715DecodeWire(b4711OffsetEvidence, "0x844F")
+                            ?.takeIf { it.keys == setOf(1) }?.get(1)
+                        S02Info("Counter GET", counter)
+                        S02Info("Source GET", sourceId?.let { b4714SourceName(it) } ?: "Not available")
+                        S02Info("Offset GET", offset?.toString() ?: "Not available")
+                        Button(onClick = { b4721RefreshRequests.trySend(Unit) },
+                            enabled = linked && s05AddressMatch && s10GetEnabled && !b4719Busy,
+                            modifier = Modifier.fillMaxWidth()) { Text("Refresh Timecode GET") }
+                        S02Notice("Timecode SET is the next verification phase after Date & Time " +
+                            "GET/SET. No unverified writes from this sheet.")
+                    }
+                    // B48.36: independent clean General sheets. These are
+                    // staging UI only; they never issue an unverified command.
+                    "b4836overlay" -> {
+                        S02Info("Current", when (b4837OverlayValue) {
+                            1 -> "On"; 0 -> "Off"; else -> "Not reported"
+                        })
+                        listOf("Off", "On").forEachIndexed { id, label ->
+                            B48179SettingsOption(
+                                label = label,
+                                selected = b4837OverlayValue == id,
+                                enabled = !b48195GeneralBusy && !b4837OverlayBusy && b4837OverlayValue != null &&
+                                    b4837OverlayValue != id && !b4837SetAttempted,
+                                busy = b4837OverlayBusy && b4837OverlayDraft == id,
+                                onClick = {
+                                    b4837OverlayDraft = id
+                                    b4837OverlayDirty = true
+                                    b4837ApplyNonce += 1
+                                }
+                            )
+                        }
+                        TextButton(onClick = {
+                            b4837OverlayDirty = false
+                            b4837RefreshNonce += 1
+                        }, enabled = !b48195GeneralBusy && !b4837OverlayBusy && !b48195CoolingBusy.value && !b48195TurboBusy.value && !b48195DimBusy.value) {
+                            Text("Refresh", color = S02Cyan)
+                        }
+                        if (b4837OverlayBusy || b4837OverlayValue == null || b4837SetAttempted)
+                            S02Info("Status", b4837OverlayStatus)
+                    }
+                    "b4836fan" -> B48184PowerOptions(B48184PowerContract.COOLING.labels)
+                    "b4836turbo" -> B48184PowerOptions(B48184PowerContract.TURBO.labels)
+                    "b48182dim" -> B48184PowerOptions(B48184PowerContract.DIM.labels)
+                    "b4836power" -> B48184PowerOptions(listOf("DC", "Battery", "Manual"))
+                    "b4836codec" -> {
+                        S02Info("Codec", "Pending recorder GET")
+                        S02Notice("Codec is staged in Settings > General. Existing Remote codec " +
+                            "behavior is unchanged. Hardware SET stays locked here until evidence and verification.")
+                    }
+                    "b4801general" -> {
+                        S02Info("Fan Cooling Mode", "Awaiting verified GET")
+                        S02Info("Turbo Cool", "Awaiting verified GET")
+                        S02Info("Overlay", "Awaiting verified GET")
+                        S02Notice("Only these three General options are in scope. GET and SET " +
+                            "will be implemented one by one after Timecode SET verification.")
+                    }
                     "b4772field:1", "b4772field:2", "b4772field:3", "b4772field:4", "b4772field:5", "b4772field:6", "b4772field:7", "b4772field:8", "b4772field:9", "b4772field:10", "b4772field:11", "b4772field:12", "b4772field:13", "b4772field:14", "b4772field:15", "b4772field:16", "b4772field:17", "b4772field:18", "b4772field:19", "b4772field:20", "b4772field:21", "b4772field:22", "b4772field:23", "b4772field:46", "b4772field:47", "b4772field:48", "b4772field:49", "b4772field:50", "b4772field:51", "b4772field:52", "b4772field:53" -> {
                         val field = b4753Catalog.firstOrNull { "b4772field:${it.id}" == sheetKey }
                         if (field != null) {
@@ -2157,6 +4651,8 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                             ?.plusDays(b4775DayDirection.toLong())?.toString()
                         val candidate = if (fresh) b4775DateOnlyTarget(raw, b4775ScreenDate, target, age)
                             else null
+                        val b4807ClockGate = b4807DateSetGate(raw, age, b4775ScreenDate,
+                            target, b4809PhysicalTime)
 
                         S02Info("Recorder Date GET", if (fresh) "0x84B5 $raw (UTC-like, NOT recorder-local)"
                             else "Refresh GET. Last raw: ${raw ?: "None"}")
@@ -2199,6 +4695,16 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                             singleLine = true, modifier = Modifier.fillMaxWidth()
                         )
                         S02Info("Date source", "Typed from PHYSICAL recorder screen; selected timezone is not available via GET")
+                        androidx.compose.material3.OutlinedTextField(
+                            value = b4809PhysicalTime,
+                            onValueChange = { b4809PhysicalTime = it.take(8)
+                                b4771ArmedUtc = null
+                                b4771IdleConsent = false },
+                            label = { Text("Physical Shogun time HH:mm:ss (if 1-day behind)") },
+                            modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        S02Notice("If DateGet is one exact day behind the phone, " +
+                            "record the PHYSICAL Shogun date and time after refreshing GET. " +
+                            "This allows one controlled +/-1-day trial only. No arbitrary SET.")
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
                                 b4775DayDirection = -1; b4771ArmedUtc = null
@@ -2211,7 +4717,14 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                         }
                         S02Info("Current recorder screen date", baselineDate?.toString() ?: "Enter the actual recorder date")
                         S02Info("New recorder date", target ?: "Choose previous/next day")
-                        S02Info("Outgoing DateSet (candidate, not sent)", candidate ?: "GET within 90s, screen date and target required")
+                        S02Info("Outgoing DateSet (candidate, not sent)",
+                            if (b4807ClockGate.allowed) candidate ?: "No candidate"
+                            else "BLOCKED: clock/date mismatch (candidate hidden)")
+                        S02Info("DateSet clock safety", b4807ClockGate.explanation)
+                        S02Info("Recorder GET projected date (phone zone)",
+                            b4807ClockGate.projectedPhoneDate ?: "Not available")
+                        S02Info("Clock discrepancy", b4807ClockGate.clockDeltaSeconds
+                            ?.let { "$it seconds (estimated; UTC-like GET)" } ?: "Not available")
                         S02Info("SET result", if (b4771MatchGet && b4771PhysicalConfirmed)
                             "Fresh GET matched + operator confirmed physical recorder DATE" else b4771Result)
                         if (b4771MatchGet && !b4771PhysicalConfirmed) {
@@ -2232,6 +4745,8 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                         // B47.75.1: explain disabled Apply instead of silently failing.
                         // Do not use s10GetEnabled for SET: GET availability is a different gate.
                         val uiBlocker = when {
+                            b4806WaitActive -> "READY wait already active; no duplicate confirmation"
+                            b4806SenderCalled -> "One sender call used this connection; reconnect for a new pilot"
                             !linked || !s05AddressMatch -> "Recorder not connected / address mismatch"
                             b4771PendingUtc != null -> "Previous SET pending. Perform fresh GET or clear local pending"
                             b12BatchRunning || b4719Busy -> "Recorder GET/operation in progress. Retry after it finishes"
@@ -2240,6 +4755,7 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                             baselineDate == null -> "Enter physical recorder date as YYYY-MM-DD"
                             target == null -> "Select PREVIOUS DAY or NEXT DAY"
                             candidate == null -> "Date candidate invalid. Refresh GET and verify entered date"
+                            !b4807ClockGate.allowed -> b4807ClockGate.explanation
                             !b4771IdleConsent -> "Confirm recorder is idle using the switch"
                             else -> null
                         }
@@ -2249,53 +4765,69 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                             enabled = uiReady, modifier = Modifier.fillMaxWidth()) {
                             Text("APPLY NEW DATE ${target ?: ""} (ARM)")
                         }
-                        if (b4771ArmedUtc != null && target == b4771ArmedUtc) {
+                        if (b4771ArmedUtc != null && target == b4771ArmedUtc &&
+                            !b4806WaitActive && !b4806SenderCalled) {
                             Button(onClick = {
                                 val before = b15Readbacks["dateTime"]
-                                val nowAge = b453LastDateRxMs?.let {
-                                    android.os.SystemClock.elapsedRealtime() - it
+                                val rxAt = b453LastDateRxMs
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                val candidate = b4775DateOnlyTarget(before, b4775ScreenDate,
+                                    target, rxAt?.let { now - it })
+                                val b4807ConfirmGate = b4807DateSetGate(
+                                    before, rxAt?.let { now - it }, b4775ScreenDate, target,
+                                    b4809PhysicalTime)
+                                val valid = b4807ConfirmGate.allowed &&
+                                    candidate != null && before != null && target != null &&
+                                    b4771IdleConsent && b4771ArmedUtc == target &&
+                                    linked && s05AddressMatch && !b12BatchRunning && !b4719Busy &&
+                                    b4771PendingUtc == null && !b4806WaitActive && !b4806SenderCalled
+                                if (valid) {
+                                    b4806Before = before
+                                    b4806Target = target
+                                    b4806ScreenDate = b4775ScreenDate
+                                    b4806RxAt = rxAt
+                                    b4806StartedAt = now
+                                    b4806EventsAtConfirm = s11ReadLiveGattEvents()
+                                    b4806WaitActive = true
+                                    b4806Status = "One-shot GATT tick reservation armed by operator; no TX yet"
+                                    b4771Result = b4806Status
+                                    b4771ArmedUtc = null
+                                    android.util.Log.i("AtomRemoteB4806",
+                                        "DATE_UI_ONE_SHOT_BEGIN target=$target current=$before " +
+                                            "ageMs=${rxAt?.let { now - it }} maxWaitMs=4000 " +
+                                            "armedByOperator=true noTxYet=true")
+                                    b4806Nonce += 1
+                                } else {
+                                    b4771ArmedUtc = null
+                                    b4771IdleConsent = false
+                                    b4806Status = "BLOCKED: fresh GET, consent, date, connection required; no TX"
+                                    b4771Result = b4806Status
+                                    android.util.Log.w("AtomRemoteB4807",
+                                        "DATE_SET_HARD_BLOCK reason=${b4807ConfirmGate.explanation} noTX=true")
+                                    android.util.Log.w("AtomRemoteB4806", "DATE_READY_UI_BLOCKED noTX=true")
                                 }
-                                val freshCandidate = b4775DateOnlyTarget(
-                                    before, b4775ScreenDate, target, nowAge)
-                                val valid = freshCandidate != null && b4771IdleConsent &&
-                                    b4771ArmedUtc == target && linked && s05AddressMatch &&
-                                    !b12BatchRunning && !b4719Busy && b4771PendingUtc == null
-                                val queued = if (valid) b4771SendDateSetPilot(freshCandidate!!, before!!) else false
-                                b4771Result = when {
-                                    queued -> "SET queued (NOT ACK). Tap GET and check physical date."
-                                    !valid -> "BLOCKED in UI: GET within 90s, date, target, idle consent and transport idle required. No TX."
-                                    else -> "BLOCKED by recorder transport. Check DATESET_BLOCKED logs. No TX."
-                                }
-                                if (!queued) android.util.Log.w("AtomRemoteB47751",
-                                    "DATE_SET_BLOCKED valid=$valid freshCandidate=${freshCandidate != null} ageMs=$nowAge " +
-                                    "linked=$linked addressMatch=$s05AddressMatch batch=$b12BatchRunning busy=$b4719Busy " +
-                                    "consent=$b4771IdleConsent target=$target ack=UNVERIFIED noTX=true")
-                                if (queued) {
-                                    b4771PendingUtc = freshCandidate
-                                    b4771SentMs = android.os.SystemClock.elapsedRealtime()
-                                    b4771MatchGet = false
-                                    b4771PhysicalConfirmed = false
-                                }
-                                b4771ArmedUtc = null
-                                b4771IdleConsent = false
-                                android.util.Log.i("AtomRemoteB4775", "DATE_ONLY_APPLY queued=$queued screenBefore=$b4775ScreenDate target=$target rawBefore=$before candidate=$freshCandidate ack=UNVERIFIED")
                             }, modifier = Modifier.fillMaxWidth()) {
-                                Text("CONFIRM DATE SET ONCE (0x04B8)")
+                                Text("CONFIRM DATE SET ONCE (atomic GATT tick)")
                             }
                         }
-                        if (b4771PendingUtc != null) {
-                            S02Notice("A candidate was queued, NOT acknowledged. GET Date again, check " +
-                                "physical date, and restore original date manually if needed. No automatic retries.")
-                            OutlinedButton(onClick = {
-                                b4771PendingUtc = null
-                                b4771SentMs = 0L
-                                b4771Result = "Local pending cleared; no recorder command sent."
-                            }, modifier = Modifier.fillMaxWidth()) { Text("CLEAR LOCAL PENDING (NO TX)") }
-                        }
+                        S02Info("DateSet GATT admission", b4806Status)
+                        if (b4806WaitActive) S02Notice(
+                            "One-shot GATT request active (max 4s). No UI re-try. " +
+                            "Fresh recorder GET and physical confirmation required.")
+                        if (b4771PendingUtc != null) S02Notice(
+                            "Date candidate was PacketLink BUFFERED, not device-ACKed. " +
+                            "GET again, verify physically, and restore original date if necessary. No auto retry.")
                         S02Notice("No selected Timezone GET exists. We do NOT use Sydney, Karachi, " +
                             "phone time, or a 1-hour display guess to construct DATE SET. " +
                             "The existing command 0x04B8 is experimental, and SET ACK remains unverified.")
                     }
+            else -> Unit
+        }
+    }
+
+    @Composable
+    fun B4838SheetPart4() {
+        when (sheetKey) {
                     "b4771datetime", "b47712time" -> {
                         val rawGet = b15Readbacks["dateTime"]
                         val elapsed = b4762RxAgeMs
@@ -2403,7 +4935,9 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                                     sendCandidate != null && before != null && stillFresh && b4771IdleConsent &&
                                     b47713PhysicalSynced && b47711PhysicalMatchConfirmed &&
                                     linked && s05AddressMatch && !b12BatchRunning
-                                val queued = if (valid) b4771SendDateSetPilot(sendCandidate!!, before!!) else false
+                                // B48.07: older hidden Date/Time sheet bypassed the
+                                // clock mismatch gate. Keep it read-only to avoid unsafe TX.
+                                val queued = false // LEGACY_SET_LOCKED; no recorder TX
                                 b4771Result = when {
                                     queued -> "DATESET CANDIDATE QUEUED; GET now and verify physical clock; ACK unknown."
                                     !valid -> "BLOCKED BY UI: Date-only (+/-1 day), fresh GET, physical recorder match, consent required. No TX."
@@ -2617,20 +5151,23 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                                 val queued = if (valid)
                                     b4767SendAirGluOffsetPilot(target, before, src, tcSrc) else false
                                 if (queued) {
+                                    b4832OffsetPilotUsed = true
+                                    b48334OffsetAwaitTarget = target
+                                    b48334OffsetAwaitBefore = before
                                     b4768PendingTarget = target
                                     b4768PendingBefore = before
-                                    b4768SentAtMs = now
+                                    b4768SentAtMs = 0L // reservation, not yet a buffered write
                                     b4768PostGetMatched = false
                                     b4768PhysicalConfirmed = false
                                     b4767TripleGetAtMs = 0L
                                 }
                                 b4785UiStatus = when {
                                     !valid -> "UI BLOCKED (NO TX): refresh GET, verify source 5 and try from a new draft"
-                                    !queued -> "TRANSPORT REJECTED (NO QUEUE): recorder unchanged. Do not repeat without fresh GET"
-                                    else -> "BUFFER QUEUED (not ACK). Refresh GET and check recorder physically; do not repeat"
+                                    !queued -> "TRANSPORT RESERVATION REJECTED: NO TX; refresh before retry"
+                                    else -> "OFFSET RESERVED: waiting up to 8s for tick admission; no TX yet"
                                 }
                                 b4767Result = b4785UiStatus
-                                android.util.Log.i("AtomRemoteB4785", "OFFSET_APPLY_RESULT before=$before target=$target uiReady=$valid queued=$queued ack=UNVERIFIED")
+                                android.util.Log.i("AtomRemoteB4785", "OFFSET_APPLY_RESULT before=$before target=$target uiReady=$valid reserved=$queued NO_TX_YET=true ack=UNVERIFIED")
                                 b4785ConfirmTarget = null
                             }) { Text("SEND ONCE") }
                         },
@@ -2661,6 +5198,13 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                     "0 and 3..20 hardware SET are unverified. Never retry without GET and physical recorder confirmation. " +
                     "No automatic resend; original value must be restored on recorder if necessary.")
                     }
+            else -> Unit
+        }
+    }
+
+    @Composable
+    fun B4838SheetPart5() {
+        when (sheetKey) {
                     "b4762:clockzone" -> {
                         S02Notice("Choose how DateGet is DISPLAYED. This never changes or identifies " +
                             "the selected recorder time zone; the recorder Zone GET/SET is unverified.")
@@ -2967,6 +5511,13 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                             }
                         }
                     }
+            else -> Unit
+        }
+    }
+
+    @Composable
+    fun B4838SheetPart6() {
+        when (sheetKey) {
                     "clock" -> {
                         S02Toggle("24-hour display", use24h) { use24h = it }
                         Text("This changes the draft display format only.", color = S02Muted, fontSize = 11.sp)
@@ -3197,21 +5748,448 @@ LaunchedEffect(b44SourceNonce, bleAddress, linked, s05LiveGattAddress) {
                         S02Info("System actions", "Locked")
                         S02Notice("Reboot, power off, format and factory reset are intentionally disabled.")
                     }
-                    else -> {
-                        S02Notice("Recorder command mapping is not yet hardware-verified. No guessed settings are sent.")
+            else -> Unit
+        }
+    }
+
+    if (sheetKey != null) {
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(
+            onDismissRequest = { activeSheet = null },
+            containerColor = S02Bg,
+            contentColor = Color.White
+        ) {
+            // B48.19C: a sibling, non-scrolling Time preflight footer. The content still
+            // scrolls normally; Date and Timecode keep their prior content and actions.
+            Box(Modifier.fillMaxWidth()) {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 690.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp,
+                        bottom = if (sheetKey == "b4818time") 130.dp else 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when (sheetKey) {
+                            "b4818date" -> "Date"; "b4818time" -> "Time";
+                            "b4819counter" -> "Timecode Counter";
+                            "b4819source" -> "Timecode Source";
+                            "b4819offset" -> "AirGlu Timecode Offset";
+                            "b4819drop" -> "Use Drop Frame";
+                            "b4836overlay" -> "Overlay"; "b4836fan" -> "Cooling Mode";
+                            "b4836turbo" -> "Turbo Cool"; "b4836power" -> "Power Priority Mode";
+                            "b48182dim" -> "Dim Display";
+                            "b4836codec" -> "Codec";
+                            "b4808date" -> "Date"; "b4808time" -> "Time"; "b4808format" -> "Time format";
+                            "b4801datetime" -> "Date & Time"; "b4801timecode" -> "Timecode"; "b4801general" -> "General"; "b4770info" -> "Device information"; "b47713clockmatch" -> "Match recorder screen time"; "b4770clock" -> "Legacy reference (hidden)"; "b4771datetime" -> "Date & Time · Full batch"; "b47712date" -> "Date · GET / SET / Verify"; "b47712time" -> "Time · GET / SET / Verify"; "b47712dateformat" -> "Date format · GET / SET status"; "b4770offset" -> "AirGlu Offset · Edit & Apply"; "b4753:Info" -> "23 Info fields"; "b4753:Date & Time" -> "8 Date & Time fields"
+                            "b4753:Timecode" -> "14 Timecode fields"; "b4753:General" -> "8 General fields"
+                            "date" -> "Date"; "time" -> "Time"; "dateformat" -> "Time format (24h / 12h)"; "timezone" -> "Time zone (recorder status)"; "clock" -> "App clock preview"; "tc" -> "Timecode Counter · GET / draft"; "source" -> "Timecode Source · GET / draft"
+                            "now" -> "Use phone time"; "tc" -> "Timecode"
+                            "source" -> "Timecode source"; "drop" -> "Dropframe"
+                            "offset" -> "Timecode offset"; "tcautorestart" -> "Auto Restart"
+                            "tchdmi" -> "HDMI Out Timecode"; "tcairgluo" -> "AirGlu Sync TC Offset"
+                            "recorder" -> "Recorder"
+                            "device" -> "Device information"; "app" -> "Application"
+                            "connections" -> "Wi-Fi & Ethernet"; "connectedapps" -> "Connected apps"
+                            "airglu" -> "AirGlu & synchronization"; "cooling" -> "Fan & cooling"
+                            "warnings" -> "Warnings & errors"; "activation" -> "Activated features"
+                            "storage" -> "Storage & recovery"; "advanced" -> "Advanced system"
+                            else -> b4753Catalog.firstOrNull { "b4772field:${it.id}" == sheetKey }?.name ?: "Factory reset"
+                        },
+                        modifier = Modifier.weight(1f), color = Color.White,
+                        fontWeight = FontWeight.Bold, fontSize = 19.sp
+                    )
+                    TextButton(onClick = { activeSheet = null }) {
+                        Text("CLOSE", color = S02Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
+                // Technical method lists and B05 internal proof gates are kept out of
+                // the operator UI. The protocol evidence is retained in source/logs.
+
+                // B48.38: small Compose functions prevent a single generated invoke
+                // body from crossing the JVM 64 KiB bytecode limit.
+                B4838SheetPart1()
+                B4838SheetPart2()
+                B4838SheetPart3()
+                B4838SheetPart4()
+                B4838SheetPart5()
+                B4838SheetPart6()
                 Divider(color = S02Border)
-                TextButton(onClick = { activeSheet = null }, modifier = Modifier.fillMaxWidth()) {
-                    Text("DONE", color = S02Cyan, fontWeight = FontWeight.Bold)
+            }
+            // B48.19F.1: Time Apply + manual GET are pinned; user never needs
+            // to scroll through HOURS / MIN / SEC / AMPM to reach Apply.
+            // This is the SAME one-shot clock sender as Date; no automatic SET.
+            if (sheetKey == "b4818time") {
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .background(Color(0xFF071216))
+                        .padding(start = 17.dp, end = 17.dp, top = 8.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = { b21RefreshTime() },
+                            enabled = linked && s05AddressMatch && s10GetEnabled && !b12BatchRunning && !b4820ClockApplyBusy,
+                            modifier = Modifier.weight(0.36f)) { Text("REFRESH", fontSize = 12.sp) }
+                        Button(onClick = { b4819f1ApplyClock("TIME") },
+                            enabled = linked && s05AddressMatch && s10GetEnabled &&
+                                !b12BatchRunning && !b4719Busy && !b4820ClockApplyBusy,
+                            modifier = Modifier.weight(0.64f),
+                            colors = ButtonDefaults.buttonColors(containerColor = S02Cyan,
+                                contentColor = Color(0xFF062123))) {
+                            if (b4820ClockApplyBusy && b4820ClockApplySection == "TIME") {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp, color = Color(0xFF062123))
+                                Spacer(Modifier.width(5.dp))
+                            }
+                            Text(if (b4820ClockApplyBusy && b4820ClockApplySection == "TIME")
+                                "APPLYING..." else "APPLY TIME", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Text(
+                        when {
+                            !linked || !s05AddressMatch -> "Recorder disconnected"
+                            b4820ClockApplyBusy ->
+                                "Applying and automatically checking one fresh recorder GET..."
+                            b4811Attempted ->
+                                "Previous Apply not yet confirmed. Use REFRESH before another SET."
+                            b4812TimeStatus != "Not applied" -> b4812TimeStatus
+                            b12BatchRunning -> "Reading recorder GET..."
+                            else -> "Adjust time, then Apply. Refresh manually if GET becomes stale."
+                        },
+                        color = S02Muted, fontSize = 11.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
+            } // B48.19F.1 fixed Time footer box
         }
     }
 }
 
 private fun s02Tc(h: Int, m: Int, s: Int, f: Int): String =
     String.format(java.util.Locale.US, "%02d:%02d:%02d:%02d", h, m, s, f)
+
+// B48.35.2: isolate Drop Frame's state and Compose lambdas from the 5,000-line
+// SettingsS02Panel composable. This is a Kotlin compiler backend size repair.
+// It does NOT change the wire serializer or any BLE/GATT/PacketLink send method.
+private data class B48352Live(
+    val linked: Boolean,
+    val addressMatched: Boolean,
+    val getEnabled: Boolean,
+    val batchBusy: Boolean,
+    val getBusy: Boolean,
+    val counterBusy: Boolean,
+    val counterPreflightBusy: Boolean,
+    val sourceBusy: Boolean,
+    val freshAtMs: Long,
+    val sourceEvidence: String,
+    val counterEvidence: String,
+    val attempted: Boolean
+)
+
+@Composable
+private fun B48352DropFrameSheet(
+    bleAddress: String,
+    linked: Boolean,
+    liveGattAddress: String?,
+    addressMatched: Boolean,
+    getEnabled: Boolean,
+    batchBusy: Boolean,
+    getBusy: Boolean,
+    counterBusy: Boolean,
+    counterPreflightBusy: Boolean,
+    sourceBusy: Boolean,
+    lastSourceFreshMs: Long,
+    sourceEvidence: String,
+    counterEvidence: String,
+    alreadyAttempted: Boolean,
+    markAttempted: () -> Unit,
+    clearAttempted: () -> Unit,
+    rearmAfterFreshGet: (Int, Int, Long) -> Boolean,
+    requestFreshGet: () -> Boolean,
+    readGattEvents: () -> List<String>,
+    sendSetOnce: (Int, Int, Int, Int, Int, Int, Int) -> Boolean
+) {
+    // rememberUpdatedState prevents suspended coroutines from reading stale
+    // snapshots of newly arrived RX data after a successful GET.
+    val live = androidx.compose.runtime.rememberUpdatedState(B48352Live(
+        linked, addressMatched, getEnabled, batchBusy, getBusy,
+        counterBusy, counterPreflightBusy, sourceBusy, lastSourceFreshMs,
+        sourceEvidence, counterEvidence, alreadyAttempted
+    ))
+    val getAction = androidx.compose.runtime.rememberUpdatedState(requestFreshGet)
+    val eventsAction = androidx.compose.runtime.rememberUpdatedState(readGattEvents)
+    val setAction = androidx.compose.runtime.rememberUpdatedState(sendSetOnce)
+    val attemptAction = androidx.compose.runtime.rememberUpdatedState(markAttempted)
+    val clearAttemptAction = androidx.compose.runtime.rememberUpdatedState(clearAttempted)
+    val rearmAction = androidx.compose.runtime.rememberUpdatedState(rearmAfterFreshGet)
+
+    var draft by remember(bleAddress, linked, liveGattAddress) { mutableStateOf<Boolean?>(null) }
+    var loadedSource by remember(bleAddress, linked, liveGattAddress) { mutableIntStateOf(-1) }
+    var baseline by remember(bleAddress, linked, liveGattAddress) { mutableStateOf(emptyMap<Int, Long>()) }
+    var seededAt by remember(bleAddress, linked, liveGattAddress) { mutableStateOf(0L) }
+    var seedPending by remember(bleAddress, linked, liveGattAddress) { mutableStateOf(false) }
+    var busy by remember(bleAddress, linked, liveGattAddress) { mutableStateOf(false) }
+    var epoch by remember(bleAddress, linked, liveGattAddress) { mutableIntStateOf(0) }
+    var target by remember(bleAddress, linked, liveGattAddress) { mutableIntStateOf(-1) }
+    var status by remember(bleAddress, linked, liveGattAddress) {
+        mutableStateOf("Reading Drop Frame from recorder...")
+    }
+
+    fun refresh() {
+        draft = null
+        loadedSource = -1
+        baseline = emptyMap()
+        seededAt = android.os.SystemClock.elapsedRealtime()
+        seedPending = true
+        status = "Reading actual Drop Frame flag and editability..."
+        val accepted = getAction.value()
+        if (!accepted) {
+            seedPending = false
+            status = "Recorder GET queue busy. Refresh again."
+        }
+        android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_REFRESH requested=$accepted noTX=true")
+    }
+
+    // The child is only composed while the Drop Frame sheet is visible.
+    LaunchedEffect(bleAddress, linked, liveGattAddress) {
+        if (linked && addressMatched && getEnabled) refresh()
+    }
+    // A partial grouped GET sometimes has TC RX but loses Source RX.
+    // Retry the read-only GET once; do not infer or send any SET.
+    LaunchedEffect(seedPending, bleAddress, linked, liveGattAddress) {
+        if (!seedPending) return@LaunchedEffect
+        kotlinx.coroutines.delay(9000L)
+        if (seedPending && linked && addressMatched && getEnabled && !getBusy && !busy) {
+            val accepted = getAction.value()
+            android.util.Log.i("AtomRemoteB4836", "DROP_FRAME_ENTRY_GET_RETRY requested=$accepted noSET=true")
+            status = if (accepted) "Retrying incomplete recorder GET..."
+                else "GET busy. Refresh after link settles."
+        }
+    }
+    LaunchedEffect(lastSourceFreshMs, getBusy, sourceEvidence, counterEvidence) {
+        if (!seedPending || getBusy || lastSourceFreshMs <= seededAt ||
+            !linked || !addressMatched) return@LaunchedEffect
+        seedPending = false
+        val read = b4835DropFrameReadback(sourceEvidence, counterEvidence)
+        val source = b4714SelectedId(sourceEvidence)
+        val tc = b4715TimecodeFields(counterEvidence)
+        if (read != null && source != null && tc != null) {
+            draft = read.first == 1
+            loadedSource = source
+            baseline = tc.toMap()
+            // B48.35.3: only a NEW matched Source+Timecode GET may authorize
+            // the next manual attempt. A different source is independent; a
+            // previously attempted source stays locked on mismatched readback.
+            var rearmed = false
+            if (read.second && source in listOf(0, 1)) {
+                // GET is already verified. Wait briefly for PacketLink to return
+                // READY before authorizing the NEXT manual Apply (no SET here).
+                for (probe in 1..10) {
+                    rearmed = rearmAction.value(source, read.first, lastSourceFreshMs)
+                    if (rearmed) break
+                    kotlinx.coroutines.delay(200L)
+                }
+            }
+            if (rearmed) clearAttemptAction.value()
+            status = if (!read.second) "Recorder value loaded. This source controls Drop Frame."
+                else if (rearmed) "Recorder verified. Select ON/OFF and Apply."
+                else "Previous SET unresolved or link busy. Refresh when idle; no retry."
+            android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_UI_REARM " +
+                "source=$source flag=${read.first} granted=$rearmed noTX=true")
+            android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_GET " +
+                "source=$source flag=${read.first} changeable=${read.second} fresh=true NO_TX=true")
+        } else status = "No matched Source/Timecode GET. Refresh again."
+    }
+
+    LaunchedEffect(epoch, bleAddress, linked, liveGattAddress) {
+        if (epoch == 0 || !busy) return@LaunchedEffect
+        val frozenBaseline = baseline.toMap()
+        val requestedSource = loadedSource
+        val desired = target
+        var fresh = false
+        for (attempt in 1..2) {
+            val preflightAt = android.os.SystemClock.elapsedRealtime()
+            val accepted = getAction.value()
+            android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_PREFLIGHT " +
+                "source=$requestedSource target=$desired requested=$accepted " +
+                "getAttempt=$attempt NO_TX_YET=true")
+            if (!accepted) break
+            for (step in 1..56) {
+                kotlinx.coroutines.delay(250L)
+                val state = live.value
+                if (!state.linked || !state.addressMatched) break
+                if (state.freshAtMs > preflightAt && !state.getBusy) {
+                    fresh = true; break
+                }
+            }
+            if (fresh || !live.value.linked || !live.value.addressMatched) break
+            if (attempt == 1) {
+                status = "Recorder Source GET incomplete. Retrying read-only once..."
+                android.util.Log.i("AtomRemoteB4836", "DROP_FRAME_PREFLIGHT_GET_RETRY noSET=true")
+                kotlinx.coroutines.delay(450L)
+            }
+        }
+        val state = live.value
+        val actual = b4715TimecodeFields(state.counterEvidence)
+        val sourceFields = b4715DecodeWire(state.sourceEvidence, "0x844D")
+        val readback = b4835DropFrameReadback(state.sourceEvidence, state.counterEvidence)
+        val source = b4714SelectedId(state.sourceEvidence)
+        val unchanged = actual != null && (1..6).all { actual[it] == frozenBaseline[it] }
+        val eligible = fresh && unchanged && source == requestedSource &&
+            requestedSource in listOf(0, 1) && readback?.second == true &&
+            sourceFields?.get(4) == 1L && actual?.get(5) in 0L..1L &&
+            desired in 0..1 && actual?.get(5) != desired.toLong() &&
+            draft == (desired == 1) && !state.attempted && !state.counterBusy &&
+            !state.counterPreflightBusy && !state.sourceBusy && !state.getBusy &&
+            !state.batchBusy && state.linked && state.addressMatched
+        android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_PREFLIGHT_RESULT " +
+            "source=$source fresh=$fresh unchanged=$unchanged changeable=${readback?.second} " +
+            "target=$desired eligible=$eligible NO_TX_YET=true")
+        if (!eligible || actual == null) {
+            status = "GET not eligible or counter changed. No SET sent; reload values."
+            busy = false
+            return@LaunchedEffect
+        }
+        val startEvents = eventsAction.value()
+        val reserved = setAction.value(
+            actual.getValue(1).toInt(), actual.getValue(2).toInt(),
+            actual.getValue(3).toInt(), actual.getValue(4).toInt(),
+            actual.getValue(5).toInt(), desired, requestedSource
+        )
+        if (!reserved) {
+            status = "PacketLink admission blocked. No SET reserved."
+            busy = false
+            return@LaunchedEffect
+        }
+        attemptAction.value() // one write maximum per BLE owner; preserve GATT latch
+        status = "Applying Drop Frame; waiting for transport and fresh GET..."
+        var queued = false
+        var cancelled = false
+        for (step in 1..64) {
+            kotlinx.coroutines.delay(250L)
+            val curr = live.value
+            if (!curr.linked || !curr.addressMatched) break
+            val delta = b02EventDelta(startEvents, eventsAction.value())
+            if (delta.any { it.contains("DROP_FRAME_BUFFER_RESULT queued=true") }) {
+                queued = true; break
+            }
+            if (delta.any { it.contains("DROP_FRAME_RESERVATION_CANCEL") ||
+                    it.contains("DROP_FRAME_BUFFER_RESULT queued=false") }) {
+                cancelled = true; break
+            }
+        }
+        if (!queued) {
+            status = if (cancelled) "No SET transmitted. Reconnect before a new pilot."
+                else "TX unconfirmed. No retry; inspect physical recorder."
+            busy = false
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(400L)
+        var postFresh = false
+        for (attempt in 1..2) {
+            val postStart = android.os.SystemClock.elapsedRealtime()
+            val postRequested = getAction.value()
+            android.util.Log.i("AtomRemoteB4836", "DROP_FRAME_POST_GET_REQUEST " +
+                "attempt=$attempt requested=$postRequested noSET=true")
+            if (!postRequested) break
+            for (step in 1..56) {
+                kotlinx.coroutines.delay(250L)
+                val curr = live.value
+                if (!curr.linked || !curr.addressMatched) break
+                if (curr.freshAtMs > postStart && !curr.getBusy) {
+                    postFresh = true; break
+                }
+            }
+            if (postFresh || !live.value.linked || !live.value.addressMatched) break
+            if (attempt == 1) {
+                status = "Recorder GET incomplete; checking once more (no second SET)..."
+                kotlinx.coroutines.delay(450L)
+            }
+        }
+        val afterState = live.value
+        val after = b4715TimecodeFields(afterState.counterEvidence)
+        val selected = b4714SelectedId(afterState.sourceEvidence)
+        val afterFlag = after?.get(5)?.toInt()
+        val matched = postFresh && selected == requestedSource &&
+            after?.get(6) == requestedSource.toLong() && afterFlag == desired &&
+            (1..4).all { after?.get(it) == actual[it] }
+        // Re-arm only after a matched fresh two-message GET and settled transport.
+        // Failure remains locked for this source, but not for a different source.
+        var rearmed = false
+        if (matched && selected != null && afterFlag != null) {
+            for (probe in 1..10) {
+                rearmed = rearmAction.value(selected, afterFlag, afterState.freshAtMs)
+                if (rearmed) break
+                kotlinx.coroutines.delay(200L) // read-only gate probe; NEVER repeats the SET
+            }
+        }
+        if (rearmed) {
+            clearAttemptAction.value()
+            draft = desired == 1
+            baseline = after!!.toMap()
+            loadedSource = requestedSource
+        }
+        status = if (matched && rearmed)
+            "Recorder confirmed ${if (desired == 1) "ON" else "OFF"}. Ready for next edit."
+        else if (matched) "Recorder matched; link still busy. Refresh to unlock next edit."
+        else "No exact GET match (read=${afterFlag ?: -1}). No retry; inspect recorder."
+        android.util.Log.i("AtomRemoteB4836", "DROP_FRAME_POST_GET_REARM " +
+            "source=$selected flag=${afterFlag ?: -1} granted=$rearmed noTX=true")
+        android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_POST_GET_RESULT " +
+            "source=$selected target=$desired read=${afterFlag ?: -1} " +
+            "fresh=$postFresh matched=$matched ack=UNVERIFIED noAutoRetry=true")
+        busy = false
+    }
+
+    val sourceGet = b4714SelectedId(sourceEvidence)
+    val counterGet = b4714TcGetSourceId(counterEvidence)
+    val read = b4835DropFrameReadback(sourceEvidence, counterEvidence)
+    val sourceMatched = sourceGet != null && sourceGet == counterGet
+    val canEdit = sourceMatched && read?.second == true && sourceGet in listOf(0, 1)
+    val loaded = draft != null && loadedSource == sourceGet &&
+        baseline.keys.containsAll((1..6).toList())
+    val selectedFlag = draft
+    S02Info("Source", if (sourceMatched) b4714SourceName(sourceGet!!)
+        else "Reading matching recorder GET...")
+    S02Info("Drop Frame", when (read?.first) { 1 -> "ON"; 0 -> "OFF"; else -> "Reading..." })
+    Row(Modifier.fillMaxWidth().background(S02Row, RoundedCornerShape(10.dp)).padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Use Drop Frame", color = Color.White, fontSize = 13.sp,
+                fontWeight = FontWeight.Bold)
+            Text(if (canEdit) "Recorder allows editing" else "Source-controlled",
+                color = S02Muted, fontSize = 11.sp)
+        }
+        Switch(checked = selectedFlag ?: (read?.first == 1),
+            onCheckedChange = { if (canEdit && loaded && !busy && !alreadyAttempted) draft = it },
+            enabled = canEdit && loaded && !busy && !alreadyAttempted && !getBusy)
+    }
+    if (canEdit) {
+        Button(onClick = {
+            val selected = draft
+            if (selected != null && loaded && !busy) {
+                target = if (selected) 1 else 0
+                busy = true
+                epoch += 1
+            }
+        }, enabled = loaded && !busy && !alreadyAttempted && !getBusy && !batchBusy &&
+            (selectedFlag != null && read != null && selectedFlag != (read.first == 1)),
+            modifier = Modifier.fillMaxWidth()) {
+            if (busy) CircularProgressIndicator(modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp, color = Color.White)
+            Text(if (busy) "  APPLYING..." else "APPLY DROP FRAME")
+        }
+    }
+    Text(status, color = S02Muted, fontSize = 12.sp)
+    if (!canEdit && read != null) {
+        Text("This source does not allow Drop Frame changes on the recorder.",
+            color = S02Muted, fontSize = 11.sp)
+    }
+    OutlinedButton(onClick = { refresh() },
+        enabled = linked && addressMatched && getEnabled && !busy && !getBusy && !batchBusy,
+        modifier = Modifier.fillMaxWidth()) { Text("REFRESH") }
+}
 
 @Composable
 private fun S02Group(title: String, subtitle: String, content: @Composable () -> Unit) {
@@ -3263,7 +6241,7 @@ private fun S02Info(title: String, value: String) {
     Row(Modifier.fillMaxWidth().background(S02Row, RoundedCornerShape(10.dp)).padding(12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(title, color = S02Muted, fontSize = 11.sp, modifier = Modifier.weight(0.43f))
-        Text(value, color = Color.White, fontSize = 11.sp, modifier = Modifier.weight(0.57f))
+        Text(value, color = S02Cyan, fontSize = 12.sp, modifier = Modifier.weight(0.57f))
     }
 }
 
@@ -3277,16 +6255,22 @@ private fun S02Toggle(label: String, checked: Boolean, onChecked: (Boolean) -> U
 }
 
 @Composable
-private fun S02Stepper(label: String, value: Int, detail: String, minus: () -> Unit, plus: () -> Unit) {
+private fun S02Stepper(label: String, value: Int, detail: String,
+    minus: () -> Unit, plus: () -> Unit, enabled: Boolean = true) {
     Row(Modifier.fillMaxWidth().background(S02Row, RoundedCornerShape(10.dp)).padding(11.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Column(Modifier.weight(1f)) {
             Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Text(detail, color = S02Muted, fontSize = 9.sp)
         }
-        TextButton(onClick = minus) { Text("−", color = S02Cyan, fontSize = 22.sp) }
-        Text(value.toString().padStart(2, '0'), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        TextButton(onClick = plus) { Text("+", color = S02Cyan, fontSize = 22.sp) }
+        TextButton(onClick = minus, enabled = enabled) {
+            Text("−", color = if (enabled) S02Cyan else S02Muted, fontSize = 22.sp)
+        }
+        Text(value.toString().padStart(2, '0'), color = S02Cyan,
+            fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        TextButton(onClick = plus, enabled = enabled) {
+            Text("+", color = if (enabled) S02Cyan else S02Muted, fontSize = 22.sp)
+        }
     }
 }
 
@@ -3314,4 +6298,79 @@ private fun b02EventDelta(previous: List<String>, current: List<String>): List<S
     }
     // History completely rolled over; fail closed rather than attribute old RX.
     return emptyList()
+}
+
+@Composable
+internal fun B48179SettingsOption(label: String, selected: Boolean, enabled: Boolean,
+    busy: Boolean, onClick: () -> Unit) {
+    Surface(modifier = Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(11.dp),
+        color = if (selected) Color(0xFF0A2B30) else S02Row,
+        border = BorderStroke(1.dp, if (selected) S02Cyan else S02Border)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(if (selected) "◉" else "○", color = if (selected) S02Cyan else S02Muted, fontSize = 19.sp)
+            Text(label, color = if (enabled || selected) Color.White else S02Muted,
+                fontSize = 13.sp, modifier = Modifier.weight(1f))
+            if (busy) CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = S02Cyan)
+            else if (selected) Text("CURRENT", color = S02Cyan, fontSize = 10.sp)
+        }
+    }
+}
+
+
+// B48.184: static message-body contract from Mac Swift metadata. Not a wire route.
+// A class metadata address is not a command ID. No opcode or transport writer is assigned here.
+internal enum class B48184PowerContract(val labels: List<String>) {
+    COOLING(listOf("Auto", "Low", "Medium")),
+    TURBO(listOf("Off", "On")),
+    DIM(listOf("Off", "On"));
+
+    // Canonical, explicit field-1 varint only; absent/default is not assumed.
+    fun encodeBody(label: String): ByteArray? {
+        val id = labels.indexOf(label)
+        return if (id < 0) null else byteArrayOf(0x08, id.toByte())
+    }
+
+    // Conservative replay decoder. Unknown fields or noncanonical bodies require further evidence.
+    fun decodeBody(body: ByteArray): String? {
+        if (body.size != 2 || body[0] != 0x08.toByte()) return null
+        return labels.getOrNull(body[1].toInt() and 0xFF)
+    }
+}
+
+// No setting is marked current or writable until an independently correlated GET exists.
+@Composable
+private fun B48184PowerOptions(options: List<String>) {
+    S02Info("Current", "Not reported")
+    options.forEach { option ->
+        B48179SettingsOption(label = option, selected = false, enabled = false, busy = false, onClick = {})
+    }
+    Text("This setting is not yet readable from the app. Use the recorder to change it.", color = S02Muted, fontSize = 12.sp)
+}
+
+// B48195: same proven Cooling GET path, no new opcode and no automatic SET.
+private suspend fun b48195ReadCooling(
+    ready: () -> Boolean, request: () -> Boolean, events: () -> List<String>
+): Int? {
+    var before = emptyList<String>()
+    var accepted = false
+    for (i in 1..40) {
+        if (!ready()) return null
+        before = events().toList()
+        if (before.isNotEmpty() && request()) { accepted = true; break }
+        kotlinx.coroutines.delay(100L)
+    }
+    if (!accepted) return null
+    val pattern = Regex("""REMOTE PAYLOAD local=true packetId=\d+ payloadLen=2 messageType=33990 data=080([012])\b""")
+    repeat(40) {
+        kotlinx.coroutines.delay(100L)
+        if (!ready()) return null
+        val fresh = b02EventDelta(before, events())
+        val delivered = fresh.any { it.contains("TRANSPORT DELIVERED label=B12.B48188CCoolingGetCandidate") }
+        val replies = fresh.mapNotNull { pattern.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+        if (delivered && replies.size == 1) return replies.single()
+    }
+    return null
 }

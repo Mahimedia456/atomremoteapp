@@ -36,6 +36,9 @@ import java.util.ArrayDeque
 import java.util.UUID
 import java.util.ConcurrentModificationException
 
+/** B48.110 H.265 one-pilot ledger, one user-authorized TX per Android process. */
+private object B48110H265PilotLedger { var queued = false }
+
 data class ZoomBoxState(
     val frameWidth: Int,
     val frameHeight: Int,
@@ -305,6 +308,9 @@ class GattClient(context: Context) {
     // confirmation. This mirror changes only from CodecProfileGet readback.
     private val _codecHardwareProfile = MutableStateFlow<Pair<Int, Int>?>(null)
     val codecHardwareProfile: StateFlow<Pair<Int, Int>?> = _codecHardwareProfile
+    // B48.80: only from a complete current-session typed 0x8643 RecordPage GET.
+    private var b4880CapabilityRawIds: Set<Int> = emptySet()
+    private var b4880CapabilityRunId: Int = -1
 
 
     // Phase 09 Input / Format is deliberately read-only. The macOS app polls
@@ -341,6 +347,19 @@ class GattClient(context: Context) {
     // the same 54-byte payload repeats after refresh.
     private val _outputPageRxGenerationR23 = MutableStateFlow(0)
     val outputPageRxGenerationR23: StateFlow<Int> = _outputPageRxGenerationR23
+    // B48.170: two Output-only, explicit manual pilots. Hardware state comes
+    // only from the correlated local Output page. Never retry a SET.
+    private data class B48170OutputAttempt(val key: String, val field: Int, val target: Int,
+        val baseGeneration: Int, val deadline: Long, @Volatile var pageRequested: Boolean = false)
+    private val _b48170OutputBusy = MutableStateFlow(false)
+    val b48170OutputBusy: StateFlow<Boolean> = _b48170OutputBusy
+    private val _b48170OutputStatus = MutableStateFlow("Refresh Output page before SET")
+    val b48170OutputStatus: StateFlow<String> = _b48170OutputStatus
+    @Volatile private var b48170OutputAttempt: B48170OutputAttempt? = null
+    @Volatile private var b48170PageAt = 0L
+    @Volatile private var b48170PageGeneration = -1
+    @Volatile private var b48170AttemptGeneration = -1
+
     private val _outputDciCropRawId = MutableStateFlow<Int?>(null)
     val outputDciCropRawId: StateFlow<Int?> = _outputDciCropRawId
     private val _outputHdmiTimecodeEnabled = MutableStateFlow<Boolean?>(null)
@@ -368,12 +387,33 @@ class GattClient(context: Context) {
         val key: String,
         val desiredValue: Int,
         val requestedLabel: String,
-        val mismatchCount: Int = 0
+        val mismatchCount: Int = 0,
+        val baselineGeneration: Int = -1,
+        val token: Int = 0,
+        val completedReadbacks: Int = 0,
+        val rejected: Boolean = false
     )
 
+    private val b48150PrimarySetKeys = setOf("source", "hdmiStandard", "triggerSource", "triggerEnabled", "hdrCamera", "hdrGamma", "hdrGamut", "hdrAuto", "hdrState", "rawStatus")
+    private val b48150Attempted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // A failed attempt requires a NEW typed generation and a new explicit operator action.
+    private val b48163AttemptGeneration = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private var b48150Token = 0
+    private val b48151InputGetAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private var pendingInputSetter: PendingInputSetter? = null
     private var inputSetterReadbackRunnable: Runnable? = null
     private val inputSetterMaxMismatchRetries = 3
+
+    // B48.145: packet-serial, evidence-first Input refresh. Normal UI refresh
+    // has only typed recorder fields; optional capability diagnostics stay callable.
+    // Camera is read after other core values to reduce overlap with Codec GET_ALL.
+    private val b48145PrimaryKeys = listOf(
+        "hdmiStandard", "triggerSource", "triggerEnabled",
+        "hdrGamma", "hdrGamut", "hdrAuto", "hdrCamera",
+        "rawStatus", "sdiLink", "activeSdiSource", "inputRange"
+    )
+    private var b48145InputRunProbes: List<InputExtendedReadPlan.Probe> = emptyList()
+    private var b48145CameraLocalRetryUsed = false
 
     private var inputExtendedGeneration = 0
     private var inputExtendedRunning = false
@@ -418,6 +458,24 @@ class GattClient(context: Context) {
 
     // 19.12.9 full connected-state backbone. Official AtomRemote exposes the
     // AppPolling page family 0x0640..0x0649. Every connection requests all pages.
+    // B48196_BATTERY_HEADER: actual recorder battery_remaining, not phone battery or power priority.
+    private val _b48196Battery = MutableStateFlow<Pair<String, Int>?>(null)
+    val b48196Battery: StateFlow<Pair<String, Int>?> = _b48196Battery
+
+    @SuppressLint("MissingPermission")
+    fun b48196BatteryGetOnce(address: String): Boolean {
+        val owner = gatt ?: return false
+        if (!owner.device.address.equals(address, ignoreCase = true)) return false
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || inputCollectorRunning || inputExtendedRunning ||
+            pendingRemotePacket != null || pendingInputSetter != null || operationInFlight ||
+            pendingOps.isNotEmpty() || !packetLink18.peerCredit() || _b4846CodecGetAll.value.running) return false
+        // Reuse hardware-proven local-zero getter. No SET or new command ID.
+        val accepted = b12RequestMappedSettingsGetOnce(0x0640)
+        if (accepted) Log.i("AtomRemoteB48196", "BATTERY_GET queued=true cmd=0x0640")
+        return accepted
+    }
+
     private val _remoteStateSnapshot = MutableStateFlow(RemoteStateSnapshot())
     val remoteStateSnapshot: StateFlow<RemoteStateSnapshot> = _remoteStateSnapshot
     private val stateSyncPages = linkedMapOf<Int, RemotePageSnapshot>()
@@ -660,6 +718,9 @@ class GattClient(context: Context) {
         inputExtendedValues.clear()
         inputExtendedResponseTypes.clear()
         inputExtendedRawPayloads.clear()
+        b48151InputGetAt.clear()
+        b48150Attempted.clear()
+        b48163AttemptGeneration.clear()
         _inputExtendedSnapshot.value = InputExtendedSnapshot()
         inputSetterReadbackRunnable?.let { mainHandler.removeCallbacks(it) }
         inputSetterReadbackRunnable = null
@@ -817,6 +878,35 @@ class GattClient(context: Context) {
     @SuppressLint("MissingPermission")
     private fun openGatt(device: BluetoothDevice) {
         closeGattOnly()
+        // A new BluetoothGatt identity starts a new strictly one-shot experiment.
+        b4810DateSetPending = null
+        b4810DateSetAttemptedThisConnection = false
+        b4824SourceSetAttemptedThisConnection = false // B48.24.2: one experimental Source write per new GATT
+        b48242SourceSetPending = null // discard any old GATT identity reservation
+        b48334OffsetPending = null // B48.33.2 discard reservation on NEW GATT identity
+        b48334OffsetQueuedThisConnection = false
+        b48334OffsetAdmissionStatus = "IDLE"
+        b48334LastQueuedOffsetAtMs = 0L
+        b4825LastQueuedSourceTarget = null // new GATT owner, no previous verified target
+        // B48.27: one counter experiment per new GATT identity. Never reuse old reservations.
+        b4827CounterSetPending = null
+        b4827CounterAttemptedThisConnection = false
+        b4828CounterSetPending = null
+        b4828CounterAttemptedThisConnection = false
+        b48291CounterLastQueued = null // new GATT owner; invalidate any old rearm ticket
+        b48293FailedCounterSourcesThisConnection.clear() // reset only for a NEW GATT owner
+        b4835DropFramePending = null // B48.35 owner-scoped one-shot; new BLE identity
+        b4835DropFrameAttemptedThisConnection = false
+        b4836UnverifiedDropFrameBySource.clear() // new recorder link, no stale tickets
+        // B48.19F.2: reset sequential CLOCK proof only with a new GATT identity.
+        b4819f2LastBufferedClockTarget = null
+        b4819f2LastBufferedClockAtMs = null
+        b4819f2LastBufferedClockOwner = null
+        b4819f2ClockEverAttempted = false
+        b4819f2CombinedPending = false
+        // B48.17 format pilot also resets ONLY on a new BluetoothGatt identity.
+        b4817FormatSetPending = null
+        b4817FormatSetAttemptedThisConnection = false
         pendingOps.clear()
         activeOp = null
         operationInFlight = false
@@ -3217,6 +3307,54 @@ class GattClient(context: Context) {
         return true
     }
 
+    // B48.176: read-only observation of the existing Input SET gate.
+    fun b48176InputTransportIdle(): Boolean =
+        pendingRemotePacket == null && pendingInputSetter == null &&
+            !inputCollectorRunning && !inputExtendedRunning && !remoteBootstrapActive
+
+    fun b48181InputNeedsFresh(key: String): Boolean {
+        val s = _inputExtendedSnapshot.value
+        val now = android.os.SystemClock.elapsedRealtime()
+        val keys = when (key) {
+            "hdrCamera", "hdrGamma", "hdrGamut", "hdrState" -> listOf(key, "hdrState", "hdrAuto")
+            "rawStatus" -> listOf(key, "hdrState")
+            else -> listOf(key)
+        }
+        return keys.any { k -> b48151InputGetAt[k]?.let { now - it in 0L..120000L } != true } ||
+            (key in b48150Attempted && s.generation <= (b48163AttemptGeneration[key] ?: s.generation))
+    }
+
+    private val _b48181InputPageRx = MutableStateFlow(0)
+    val b48181InputPageRx: StateFlow<Int> = _b48181InputPageRx
+
+    fun b48176LogHdrGateReason(target: Int): String {
+        val s = _inputExtendedSnapshot.value
+        val raw = s.rawPayloads["hdrState"]?.uppercase()
+        val auto = s.rawPayloads["hdrAuto"]?.uppercase()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val fresh = listOf("hdrState", "hdrAuto").all { k ->
+            b48151InputGetAt[k]?.let { now - it in 0L..120000L } == true
+        }
+        val reason = when {
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available -> "Recorder not connected"
+            !b48176InputTransportIdle() || s.running -> "Recorder busy; wait for refresh then tap again"
+            s.responseTypes["hdrState"] != 0x806D || s.responseTypes["hdrAuto"] != 0x8071 -> "Refresh Input; typed HDR GET missing"
+            auto != "08001001" -> "HDR Auto Off permission not confirmed"
+            raw !in setOf("08001000", "08001001", "08011000", "08011001") || !fresh -> "Refresh Input; HDR GET stale or unknown"
+            raw?.substring(2, 4)?.toIntOrNull(16) == target -> "Already selected"
+            "hdrState" in b48150Attempted && s.generation <= (b48163AttemptGeneration["hdrState"] ?: s.generation) -> "Refresh Input before another attempt"
+            else -> "Transport did not admit command; refresh Input"
+        }
+        Log.i("B48176LogHdr", "GATE target=$target reason=$reason raw=$raw auto=$auto fresh=$fresh generation=${s.generation}")
+        return reason
+    }
+
+    private fun b48162RangeValue(raw: String?): Int? = when (raw?.uppercase()) {
+        "08011001", "08001001" -> 1
+        "08011002", "08001002" -> 2
+        else -> null
+    }
+
     private fun beginInputSetter(
         key: String,
         desiredValue: Int,
@@ -3225,7 +3363,98 @@ class GattClient(context: Context) {
         enabled: Boolean? = null
     ): Boolean {
         if (!canQueueOfficialInputSetter(requestedLabel)) return false
-
+        // B48.156: never write manual camera parameters without current typed
+        // HDR state/Auto evidence. State semantics still require physical proof.
+        if (key in setOf("hdrCamera", "hdrGamma", "hdrGamut")) {
+            val snap = _inputExtendedSnapshot.value
+            val now = android.os.SystemClock.elapsedRealtime()
+            val fresh = listOf("hdrState", "hdrAuto").all { k ->
+                b48151InputGetAt[k]?.let { now - it in 0L..120000L } == true
+            }
+            val manualCandidate = snap.responseTypes["hdrState"] == 0x806D &&
+                snap.rawPayloads["hdrState"]?.uppercase() == "08011001" &&
+                snap.responseTypes["hdrAuto"] == 0x8071 &&
+                snap.rawPayloads["hdrAuto"]?.uppercase() == "08001001"
+            if (!fresh || !manualCandidate || snap.running || snap.generation != inputExtendedGeneration) {
+                Log.i("B48156InputSet", "MANUAL_HDR_LOCK key=$key state=${snap.rawPayloads["hdrState"]} auto=${snap.rawPayloads["hdrAuto"]} fresh=$fresh")
+                return false
+            }
+        }
+        val primary = key in b48150PrimarySetKeys
+        val baselineGeneration = inputExtendedGeneration
+        if (primary) {
+            val snapshot = _inputExtendedSnapshot.value
+            val expected = when (key) {
+                "source" -> 0x8064
+                "hdmiStandard" -> 0x8068
+                "triggerSource" -> 0x8069
+                "triggerEnabled" -> 0x806A
+                "hdrCamera" -> 0x806E
+                "hdrGamma" -> 0x806F
+                "hdrGamut" -> 0x8070
+                "hdrAuto" -> 0x8071
+                "hdrState" -> 0x806D
+                "rawStatus" -> 0x8076
+                else -> -1
+            }
+            val raw = snapshot.rawPayloads[key]
+            val currentId = if (key == "rawStatus") b48162RangeValue(raw) else raw?.takeIf { it.length >= 4 && it.startsWith("08", ignoreCase = true) }
+                ?.substring(2, 4)?.toIntOrNull(16)?.takeIf { it < 128 }
+            val typedAt = b48151InputGetAt[key]
+            val age = typedAt?.let { android.os.SystemClock.elapsedRealtime() - it }
+            val reason = when {
+                snapshot.running -> "scan_running"
+                snapshot.generation != baselineGeneration -> "generation_mismatch"
+                snapshot.responseTypes[key] != expected -> "typed_response_missing"
+                currentId == null -> "scalar_missing"
+                currentId == desiredValue -> "already_current"
+                age == null -> "freshness_missing"
+                age !in 0L..120000L -> "freshness_expired"
+                key in b48150Attempted && baselineGeneration <= (b48163AttemptGeneration[key] ?: baselineGeneration) -> "refresh_required_after_attempt"
+                else -> null
+            }
+            // B48.162: legalize uses the official Mac InputRangeMsg enum, not RAW type.
+            // RangeStateMsg field 1 is optionEnabled; field 2 is actual range.
+            if (key == "rawStatus" && (commandId != 0x0085 || desiredValue !in 1..2 ||
+                raw?.uppercase() !in setOf("08011001", "08011002") ||
+                snapshot.responseTypes["hdrState"] != 0x806D ||
+                snapshot.rawPayloads["hdrState"]?.uppercase() !in setOf("08001000", "08001001") ||
+                b48151InputGetAt["hdrState"]?.let { android.os.SystemClock.elapsedRealtime() - it in 0L..120000L } != true)) {
+                Log.i("B48162Legalize", "BLOCK range=$raw logHdr=${snapshot.rawPayloads["hdrState"]} target=$desiredValue")
+                return false
+            }
+            if (key == "hdrState" && (desiredValue !in 0..1 ||
+                snapshot.responseTypes["hdrAuto"] != 0x8071 ||
+                snapshot.rawPayloads["hdrAuto"]?.uppercase() != "08001001" ||
+                b48151InputGetAt["hdrAuto"]?.let { android.os.SystemClock.elapsedRealtime() - it in 0L..120000L } != true ||
+                raw?.uppercase() !in setOf("08001000", "08001001", "08011000", "08011001"))) {
+                Log.i("B48157InputSet", "LOG_HDR_BLOCK fresh HDR Auto Off and typed state required")
+                return false
+            }
+            if (reason != null) {
+                Log.i("B48150InputSet", "BLOCK key=$key current=$currentId target=$desiredValue generation=$baselineGeneration attempted=${key in b48150Attempted} reason=$reason ageMs=$age expected=0x${expected.toString(16)} actualType=${snapshot.responseTypes[key]}")
+                return false
+            }
+            // B48.166: field 2 is not proven to be a write permission on AG2.
+            // Allow a manual boolean pilot only with an exact typed state, retain fresh-generation and rejection guards.
+            if (key == "triggerEnabled") {
+                if (commandId != 0x006E || enabled == null || desiredValue !in 0..1 ||
+                    raw?.uppercase() !in setOf("08001000", "08011000", "08001001", "08011001")) {
+                    Log.i("B48164InputSet", "MODE_BLOCK invalid_typed_state raw=$raw target=$desiredValue")
+                    return false
+                }
+                Log.i("B48166InputSet", "MODE_MANUAL_PILOT raw=$raw target=$desiredValue; recorder may reject")
+            }
+            if (key == "source" && (commandId != 0x0066 || currentId !in 0..7 || desiredValue !in 0..7)) {
+                Log.i("B48164InputSet", "SOURCE_BLOCK raw=$raw target=$desiredValue")
+                return false
+            }
+            // Reserve before enqueue: no second write from the same baseline, even after an ambiguous failure.
+            if (key in b48150Attempted) Log.i("B48163InputSet", "EXPLICIT_REARM key=$key generation=$baselineGeneration previous=${b48163AttemptGeneration[key]}")
+            b48150Attempted.add(key)
+            b48163AttemptGeneration[key] = baselineGeneration
+            Log.i("B48150InputSet", "PILOT_BASELINE key=$key current=$currentId target=$desiredValue generation=$baselineGeneration raw=$raw cmd=0x${commandId.toString(16)}")
+        }
         val queued = if (enabled != null) {
             enqueueOfficialRemoteCommandProtoBool1(
                 commandId = commandId,
@@ -3247,7 +3476,15 @@ class GattClient(context: Context) {
             return false
         }
 
-        pendingInputSetter = PendingInputSetter(key, desiredValue, requestedLabel)
+        val token = ++b48150Token
+        pendingInputSetter = PendingInputSetter(key, desiredValue, requestedLabel,
+            baselineGeneration = baselineGeneration, token = token)
+        if (primary) {
+            Log.i("B48150InputSet", "PILOT_QUEUED key=$key target=$desiredValue token=$token cmd=0x${commandId.toString(16)}")
+            mainHandler.postDelayed({
+                if (pendingInputSetter?.token == token) failPendingInputSetter("Input SET verification timed out; no retry")
+            }, 35000L)
+        }
         _inputSetterState.value = InputSetterState(
             busy = true,
             key = key,
@@ -3371,6 +3608,35 @@ class GattClient(context: Context) {
         )
     }
 
+    // B48.150: explicit pilot, not a claim of official SET wire parity.
+    // The GET enum labels are one-based; the old edit catalog is zero-based.
+    // Pilot sends the GET-domain ID once; user verifies physical state.
+    fun b48150TryInputSet(key: String, catalogValue: Int): Boolean {
+        if (key == "source") return setOfficialInputSource(catalogValue)
+        val catalog = when (key) {
+            "hdmiStandard" -> InputEditCatalog.hdmiStandardOptions
+            "hdrCamera" -> InputEditCatalog.hdrCameraOptions
+            "hdrGamma" -> InputEditCatalog.hdrGammaOptions
+            "hdrGamut" -> InputEditCatalog.hdrGamutOptions
+            "hdrAuto", "hdrState", "rawStatus" -> listOf(InputEditCatalog.Option(0, "Off"), InputEditCatalog.Option(1, "On"))
+            else -> return false
+        }
+        val option = catalog.firstOrNull { it.value == catalogValue } ?: return false
+        val commandId = when (key) {
+            "hdmiStandard" -> InputEditCatalog.HDMI_STANDARD_SET
+            "hdrCamera" -> InputEditCatalog.HDR_CAMERA_SET
+            "hdrGamma" -> InputEditCatalog.HDR_GAMMA_SET
+            "hdrGamut" -> InputEditCatalog.HDR_GAMUT_SET
+            "hdrAuto" -> InputEditCatalog.HDR_AUTO_ENABLE_SET
+            "hdrState" -> InputEditCatalog.HDR_ENABLE_STATE_SET
+            "rawStatus" -> 0x0085 // Official Mac legalizeChanged: -> InputRangeMsg
+            else -> return false
+        }
+        val wireCandidate = if (key in setOf("hdrAuto", "hdrState")) option.value else option.value + 1
+        return beginInputSetter(key, wireCandidate, "$key: ${option.label}", commandId,
+            enabled = if (key in setOf("hdrAuto", "hdrState")) option.value == 1 else null)
+    }
+
     private fun scheduleInputSetterReadback(key: String, attempt: Int) {
         inputSetterReadbackRunnable?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
@@ -3386,11 +3652,7 @@ class GattClient(context: Context) {
                 return@Runnable
             }
 
-            val queued = if (key == "source" || key == "hdrState") {
-                refreshGranularInputState(sourceOnly = key == "source")
-            } else {
-                refreshExtendedInputState()
-            }
+            val queued = refreshExtendedInputState()
 
             appendEvent(
                 "TCS20.03.7 INPUT SET READBACK key=$key attempt=$attempt queued=$queued"
@@ -3409,8 +3671,23 @@ class GattClient(context: Context) {
         val pending = pendingInputSetter ?: return
         if (pending.key != key || actualValue == null) return
 
+        if (key in b48150PrimarySetKeys) {
+            if (inputExtendedGeneration <= pending.baselineGeneration) return
+            Log.i("B48150InputSet", "PILOT_POST_GET key=$key target=${pending.desiredValue} actual=$actualValue generation=$inputExtendedGeneration rejected=${pending.rejected}")
+            if (pending.rejected) {
+                failPendingInputSetter("Recorder explicitly rejected SET; inspect fresh readback")
+                return
+            }
+        }
         val matched = actualValue == pending.desiredValue
         if (matched) {
+            // B48.153: re-arm only these controls after their own newer,
+            // correlated, matching GET. A failure requires a later typed generation and explicit action.
+            if (key in b48150PrimarySetKeys) {
+                b48150Attempted.remove(key)
+                b48163AttemptGeneration.remove(key)
+                Log.i("B48153InputSet", "VERIFIED_GET_REARM key=$key target=${pending.desiredValue} actual=$actualValue generation=$inputExtendedGeneration token=${pending.token}")
+            }
             appendEvent(
                 "TCS20.03.7 INPUT SET CONFIRMED key=$key desired=${pending.desiredValue} " +
                     "actual=$actualValue mismatches=${pending.mismatchCount} label=${pending.requestedLabel}"
@@ -3420,7 +3697,7 @@ class GattClient(context: Context) {
                 key = key,
                 requestedLabel = pending.requestedLabel,
                 requestedValue = pending.desiredValue,
-                status = "${pending.requestedLabel} confirmed by recorder",
+                status = if (key in b48150PrimarySetKeys) "${pending.requestedLabel}: fresh GET matched; verify physical recorder and ACK evidence" else "${pending.requestedLabel} confirmed by recorder",
                 confirmed = true
             )
             pendingInputSetter = null
@@ -3440,6 +3717,7 @@ class GattClient(context: Context) {
                 "TCS20.03.7 INPUT SET MISMATCH key=$key desired=${pending.desiredValue} " +
                     "actual=$actualValue label=${pending.requestedLabel}"
             )
+            if (key in b48150PrimarySetKeys) b48163AttemptGeneration[key] = inputExtendedGeneration
             val status = when (key) {
                 "source" ->
                     "Recorder kept the current input. The requested connector may not have a usable signal."
@@ -3480,6 +3758,7 @@ class GattClient(context: Context) {
 
     private fun failPendingInputSetter(reason: String) {
         val pending = pendingInputSetter ?: return
+        if (pending.key in b48150PrimarySetKeys) b48163AttemptGeneration[pending.key] = inputExtendedGeneration
         appendEvent(
             "TCS20.03.7 INPUT SET NOT_CONFIRMED key=${pending.key} " +
                 "desired=${pending.desiredValue} reason=$reason"
@@ -3498,12 +3777,24 @@ class GattClient(context: Context) {
 
     @SuppressLint("MissingPermission")
 
-    fun refreshExtendedInputState(): Boolean {
+    // includeDiagnostics is opt-in: the standard Input tab never waits on
+    // capability-list / metadata commands that timed out in B48.144 hardware RX.
+    fun b48183RecoverMissingInput(expectedGeneration: Int, missing: Set<String>): Boolean {
+        if (missing.isEmpty() || inputExtendedGeneration != expectedGeneration || inputExtendedRunning ||
+            pendingInputSetter != null || b48150Attempted.isNotEmpty() ||
+            inputExtendedResponseTypes["source"] != 0x8064 || "source" in missing) return false
+        return refreshExtendedInputState(onlyMissing = missing)
+    }
+
+    fun refreshExtendedInputState(includeDiagnostics: Boolean = false, onlyMissing: Set<String>? = null): Boolean {
         if (!_tcsRemoteState.value.available || !_tcsPairingState.value.acceptWritten) {
             appendEvent("TCS20.03.6.10 EXT INPUT blocked session-not-ready")
             return false
         }
-        if (inputExtendedRunning) return true
+        if (inputExtendedRunning) return onlyMissing == null
+        if (onlyMissing != null && (includeDiagnostics || pendingInputSetter != null ||
+            b48150Attempted.isNotEmpty() || onlyMissing.isEmpty() ||
+            inputExtendedResponseTypes["source"] != 0x8064 || "source" in onlyMissing)) return false
         if (
             InputExtendedStartPolicy.hasRealOwner(
                 coreInputRunning = inputCollectorRunning,
@@ -3527,9 +3818,54 @@ class GattClient(context: Context) {
         )
 
         inputExtendedGeneration += 1
+        // B48.162: 0x0085 is a SET in official Mac binary; never issue it as a diagnostic GET.
+        b48145InputRunProbes = if (includeDiagnostics) InputExtendedReadPlan.probes.filterNot { it.commandId == 0x0085 } else
+            b48145PrimaryKeys.mapNotNull { key ->
+                InputExtendedReadPlan.probes.firstOrNull { it.key == key }
+            }
+        // B48.156: append a typed Input HDR State GET after the unchanged fast plan.
+        b48145InputRunProbes = b48145InputRunProbes + InputExtendedReadPlan.Probe("hdrState", 0x0071, "Input HDR State")
+        // Append verified source GET without reordering the existing normal probes.
+        b48145InputRunProbes = b48145InputRunProbes + InputExtendedReadPlan.Probe("source", 0x0064, "Input Source")
+        if (!includeDiagnostics) {
+            val ordered = listOf("source", "hdrState", "hdrAuto", "hdrCamera", "hdrGamma", "hdrGamut",
+                "hdmiStandard", "triggerSource", "triggerEnabled", "rawStatus")
+            val existing = b48145InputRunProbes
+            b48145InputRunProbes = ordered.mapNotNull { key -> existing.firstOrNull { it.key == key } } +
+                existing.filter { it.key !in ordered }
+        }
+        val verifyKey = pendingInputSetter?.key
+        if (verifyKey != null && verifyKey in b48150PrimarySetKeys) {
+            val priority = when (verifyKey) {
+                "triggerSource", "triggerEnabled" -> listOf(verifyKey, "triggerSource", "triggerEnabled")
+                "hdmiStandard", "source" -> listOf(verifyKey)
+                else -> listOf(verifyKey, "hdrAuto", "hdrState", "rawStatus", "hdrCamera", "hdrGamma", "hdrGamut")
+            }.distinct()
+            val existing = b48145InputRunProbes
+            b48145InputRunProbes = priority.mapNotNull { k -> existing.firstOrNull { it.key == k } } + existing.filter { it.key !in priority }
+            Log.i("B48163InputSet", "POST_SET_GET_PRIORITY key=$verifyKey generation=$inputExtendedGeneration order=${b48145InputRunProbes.map { it.key }}")
+        }
+        if (onlyMissing != null) {
+            b48145InputRunProbes = b48145InputRunProbes.filter { it.key in onlyMissing }
+            Log.i("B48183Input", "MISSING_ONLY generation=$inputExtendedGeneration keys=${b48145InputRunProbes.map { it.key }}")
+        }
+        b48145CameraLocalRetryUsed = false
+        appendEvent(
+            "B48145 INPUT RUN_PLAN generation=$inputExtendedGeneration " +
+                "diagnostics=$includeDiagnostics probes=${b48145InputRunProbes.map { it.key }}"
+        )
         appendEvent("TCS20.12.3 EXT INPUT REFRESH RETAIN previousValues=${inputExtendedValues.size}")
-        inputExtendedResponseTypes.clear()
-        inputExtendedRawPayloads.clear()
+        if (onlyMissing == null) {
+            inputExtendedResponseTypes.clear()
+            inputExtendedRawPayloads.clear()
+            b48151InputGetAt.clear()
+        } else {
+            onlyMissing.forEach { key ->
+                inputExtendedResponseTypes.remove(key)
+                inputExtendedRawPayloads.remove(key)
+                b48151InputGetAt.remove(key)
+            }
+        }
         inputExtendedIndex = 0
         // R10 hardware evidence: HDMI Standard, Trigger Source, Trigger Enabled,
         // Camera, Gamma, Gamut and HDR Auto all returned typed payloads on local=true.
@@ -3538,20 +3874,29 @@ class GattClient(context: Context) {
         inputExtendedRunning = true
         inputExtendedActive = null
         publishExtendedInput(true, false, "Reading Input details...")
-        appendEvent("TCS20.03.6.10 EXT INPUT START generation=$inputExtendedGeneration getters=${InputExtendedReadPlan.probes.size}")
+        appendEvent("TCS20.03.6.10 EXT INPUT START generation=$inputExtendedGeneration getters=${b48145InputRunProbes.size}")
+        val scanGeneration = inputExtendedGeneration
+        mainHandler.postDelayed({
+            if (inputExtendedRunning && inputExtendedGeneration == scanGeneration) {
+                val owner = pendingRemotePacket?.label
+                Log.w("B48163InputSet", "SCAN_DEADLINE generation=$scanGeneration owner=$owner completed=${inputExtendedResponseTypes.size} noTransportReset=true")
+                if (pendingInputSetter != null) failPendingInputSetter("Input readback incomplete; refresh or reconnect if transport busy")
+                finishExtendedInput(status = if (owner != null) "Input refresh incomplete: transport busy ($owner). Reconnect before another SET." else "Input refresh incomplete: refresh again before SET.")
+            }
+        }, if (includeDiagnostics) 45000L else 25000L)
         return queueExtendedInputProbe()
     }
 
+    fun refreshExtendedInputDiagnostics(): Boolean = refreshExtendedInputState(includeDiagnostics = true)
+
     private fun publishExtendedInput(running: Boolean, unchanged: Boolean, status: String) {
-        val completed = inputExtendedValues.values.count {
-            !it.startsWith("NO_RESPONSE") && !it.startsWith("REJECT")
-        }
+        val completed = b48145InputRunProbes.count { inputExtendedResponseTypes.containsKey(it.key) }
         _inputExtendedSnapshot.value = InputExtendedSnapshot(
             generation = inputExtendedGeneration,
             running = running,
             unchanged = unchanged,
             completed = completed,
-            expected = InputExtendedReadPlan.probes.size,
+            expected = b48145InputRunProbes.size,
             values = inputExtendedValues.toMap(),
             responseTypes = inputExtendedResponseTypes.toMap(),
             rawPayloads = inputExtendedRawPayloads.toMap(),
@@ -3564,13 +3909,14 @@ class GattClient(context: Context) {
         inputExtendedTimeout = null
         inputExtendedActive = null
         inputExtendedRunning = false
-        val completed = inputExtendedValues.values.count {
-            !it.startsWith("NO_RESPONSE") && !it.startsWith("REJECT")
-        }
-        publishExtendedInput(false, unchanged, status ?: "Input details complete: $completed/${InputExtendedReadPlan.probes.size}")
+        val completed = b48145InputRunProbes.count { inputExtendedResponseTypes.containsKey(it.key) }
+        publishExtendedInput(false, unchanged, status ?: "Input details complete: $completed/${b48145InputRunProbes.size}")
         pendingInputSetter?.let { pending ->
-            if (pending.key != "source" && pending.key != "hdrState") {
-                if (pending.mismatchCount < inputSetterMaxMismatchRetries) {
+            run {
+                val primary = pending.key in b48150PrimarySetKeys
+                val passes = pending.completedReadbacks + 1
+                if (primary) pendingInputSetter = pending.copy(completedReadbacks = passes)
+                if (pending.mismatchCount < inputSetterMaxMismatchRetries && (!primary || passes < 2)) {
                     appendEvent(
                         "TCS20.03.7 INPUT SET SETTLE RETRY key=${pending.key} " +
                             "mismatches=${pending.mismatchCount}"
@@ -3581,12 +3927,19 @@ class GattClient(context: Context) {
                 }
             }
         }
-        appendEvent("TCS20.03.6.13 EXT INPUT COMPLETE generation=$inputExtendedGeneration completed=$completed/${InputExtendedReadPlan.probes.size} unchanged=$unchanged")
+        appendEvent("TCS20.03.6.13 EXT INPUT COMPLETE generation=$inputExtendedGeneration completed=$completed/${b48145InputRunProbes.size} unchanged=$unchanged")
+    }
+
+    private fun b48163ScheduleInputProbe(delayMs: Long) {
+        val generation = inputExtendedGeneration
+        mainHandler.postDelayed({
+            if (inputExtendedRunning && inputExtendedGeneration == generation) queueExtendedInputProbe()
+        }, delayMs)
     }
 
     private fun queueExtendedInputProbe(): Boolean {
         if (!inputExtendedRunning) return false
-        if (inputExtendedIndex >= InputExtendedReadPlan.probes.size) {
+        if (inputExtendedIndex >= b48145InputRunProbes.size) {
             finishExtendedInput()
             return true
         }
@@ -3594,10 +3947,7 @@ class GattClient(context: Context) {
             appendEvent(
                 "TCS20.03.6.10-R2 EXT INPUT defer real-owner=${pendingRemotePacket?.label}"
             )
-            mainHandler.postDelayed(
-                { queueExtendedInputProbe() },
-                InputExtendedStartPolicy.RETRY_WHILE_PACKETLINK_BUSY_MS
-            )
+            b48163ScheduleInputProbe(InputExtendedStartPolicy.RETRY_WHILE_PACKETLINK_BUSY_MS)
             return true
         }
 
@@ -3605,16 +3955,16 @@ class GattClient(context: Context) {
         // turn only BETWEEN Extended Input probes, never during an active packet.
         // This retains the original input probe index, variant and response contract.
         if (audioR2701YieldAllowed()) {
-            mainHandler.postDelayed({ queueExtendedInputProbe() }, 180L)
+            b48163ScheduleInputProbe(180L)
             return true
         }
         // R27.08 Mic/Line: one non-local polling GET in this genuinely idle gap.
         // Preserve Input index/variant and never change the active Input payload.
         if (r2708MicYieldToInputGap()) {
-            mainHandler.postDelayed({ queueExtendedInputProbe() }, 180L)
+            b48163ScheduleInputProbe(180L)
             return true
         }
-        val probe = InputExtendedReadPlan.probes[inputExtendedIndex]
+        val probe = b48145InputRunProbes[inputExtendedIndex]
         val localRoute = inputExtendedVariant == 1
         val packetId = if (localRoute) 0 else {
             tcsCommandSequence = if (tcsCommandSequence >= 255) 1 else tcsCommandSequence + 1
@@ -3642,10 +3992,7 @@ class GattClient(context: Context) {
                 "TCS20.03.6.10-R2 EXT INPUT waiting-for-packetlink-ready " +
                     "index=$inputExtendedIndex state=${packetLink18.state()}"
             )
-            mainHandler.postDelayed(
-                { queueExtendedInputProbe() },
-                InputExtendedStartPolicy.RETRY_WHILE_PACKETLINK_BUSY_MS
-            )
+            b48163ScheduleInputProbe(InputExtendedStartPolicy.RETRY_WHILE_PACKETLINK_BUSY_MS)
             return true
         }
         armExtendedInputTimeout(probe)
@@ -3661,21 +4008,44 @@ class GattClient(context: Context) {
                 finishExtendedInput(status = "Recorder transport ended during Input refresh")
                 return@Runnable
             }
-            if (inputExtendedVariant == 1) {
+            // B48.145: Camera `0x0073` was observed earlier as typed `0x806E`,
+            // but in the 04:38 capture overlapped a Codec `0x813C` and timed out.
+            // Retry the same local GET at most once after 450ms. Never accept
+            // a non-Camera RX as proof, and never change any SET sender.
+            if (probe.key == "hdrCamera" && inputExtendedVariant == 1 && !b48145CameraLocalRetryUsed) {
+                b48145CameraLocalRetryUsed = true
+                appendEvent("B48145 CAMERA_LOCAL_RETRY_AFTER_TIMEOUT cmd=0x73 delayMs=450")
+                inputExtendedActive = null
+                b48163ScheduleInputProbe(450L)
+                return@Runnable
+            }
+            // B48.144: 04:00-04:02 live capture shows optional camera/gamma/gamut
+            // capability and metadata GETs repeatedly returning 0xFFFF or timing out.
+            // These are READ-ONLY diagnostics, not SET verification fields. Do NOT
+            // spend a second 1600ms retry on them during ordinary Input refresh.
+            // Working core GETs and their local->nonlocal fallback stay unchanged.
+            val diagnosticOnly = probe.key in setOf(
+                "hdrCameraList", "hdrGammaList", "hdrGamutList", "cameraMetadata", "changeId"
+            )
+            // Camera is proven local=true when the recorder answers; the old
+            // non-local fallback timed out on both B48.144 runs. Keep camera
+            // limited to the one controlled local retry instead of wasting 1.6s.
+            if (inputExtendedVariant == 1 && !diagnosticOnly && probe.key != "hdrCamera") {
                 appendEvent(
                     "TCS20.03.6.10-R10 EXT INPUT local-first timeout; trying non-local fallback label=${probe.label}"
                 )
                 inputExtendedVariant = 0
                 inputExtendedActive = null
-                mainHandler.postDelayed({ queueExtendedInputProbe() }, 220L)
+                b48163ScheduleInputProbe(220L)
                 return@Runnable
             }
+            if (diagnosticOnly) appendEvent("B48144 INPUT OPTIONAL_FAST_SKIP key=${probe.key} no_correlated_RX=true")
             inputExtendedValues[probe.key] = "NO_RESPONSE"
             inputExtendedIndex += 1
             inputExtendedVariant = 1
             inputExtendedActive = null
             publishExtendedInput(true, false, "Reading Input details...")
-            mainHandler.postDelayed({ queueExtendedInputProbe() }, 25L)
+            b48163ScheduleInputProbe(25L)
         }
         inputExtendedTimeout = task
         mainHandler.postDelayed(task, 1600L)
@@ -3685,6 +4055,44 @@ class GattClient(context: Context) {
         val probe = inputExtendedActive ?: return false
         if (!inputExtendedRunning) return false
         if (messageType == REMOTE_GENERIC_SUCCESS || body.isEmpty()) return false
+
+        // B48.143 INPUT typed correlation. Previous implementation wrongly
+        // accepted ANY nonempty RX (e.g. Codec 0x813C as Input Change 0x0083,
+        // and Codec 0x8643 as Gamut Options 0x007D). We must not terminate the
+        // outstanding Input GET or publish a fake field on unrelated PacketLink RX.
+        // Expected types below are from live typed Android evidence. Unproven
+        // optional probes use strict 0x8000|GET fallback and may time out safely.
+        val expectedResponse = when (probe.commandId) {
+            0x0064 -> 0x8064  // Input Source: existing typed local route
+            0x0069 -> 0x8068  // HDMI Standard
+            0x006B -> 0x8069  // Trigger Source
+            0x006D -> 0x806A  // Trigger Detect/Enabled
+            0x0071 -> 0x806D  // Input HDR State (typed core evidence)
+            0x0073 -> 0x806E  // Camera
+            0x0075 -> 0x806F  // Gamma
+            0x0077 -> 0x8070  // Gamut
+            0x0079 -> 0x8071  // HDR Auto
+            0x007F -> 0x807F  // SDI Link
+            0x0080 -> 0x8080  // Active SDI Input
+            0x0081 -> 0x8072  // Input Range (nested / no scalar field1)
+            0x0084 -> 0x8076  // RAW Input
+            0x0086 -> 0x8086  // HDMI Standard Options
+            else -> probe.commandId or 0x8000
+        }
+        if (messageType != expectedResponse) {
+            appendEvent(
+                "B48143 INPUT RX UNCORRELATED key=${probe.key} cmd=0x${probe.commandId.toString(16).uppercase()} " +
+                    "expected=0x${expectedResponse.toString(16).uppercase()} " +
+                    "got=0x${messageType.toString(16).uppercase()} " +
+                    "local=$local ignored=true"
+            )
+            return false
+        }
+        appendEvent(
+            "B48143 INPUT RX CORRELATED key=${probe.key} cmd=0x${probe.commandId.toString(16).uppercase()} " +
+                "response=0x${messageType.toString(16).uppercase()} " +
+                "local=$local accepted=true"
+        )
 
         inputExtendedTimeout?.let { mainHandler.removeCallbacks(it) }
         inputExtendedTimeout = null
@@ -3696,7 +4104,7 @@ class GattClient(context: Context) {
                 )
                 inputExtendedVariant = 0
                 inputExtendedActive = null
-                mainHandler.postDelayed({ queueExtendedInputProbe() }, 220L)
+                b48163ScheduleInputProbe(220L)
                 return true
             }
             inputExtendedValues[probe.key] = "REJECT"
@@ -3704,7 +4112,7 @@ class GattClient(context: Context) {
             inputExtendedVariant = 1
             inputExtendedActive = null
             publishExtendedInput(true, false, "Reading Input details...")
-            mainHandler.postDelayed({ queueExtendedInputProbe() }, 25L)
+            b48163ScheduleInputProbe(25L)
             return true
         }
 
@@ -3714,8 +4122,23 @@ class GattClient(context: Context) {
         inputExtendedValues[probe.key] = InputExtendedReadPlan.displayValue(probe.key, body, printable)
         inputExtendedResponseTypes[probe.key] = messageType
         inputExtendedRawPayloads[probe.key] = raw
+        // B48.162: Range state is field 2, never field 1 (optionEnabled).
+        val setterReadback = if (probe.key == "rawStatus") b48162RangeValue(raw) else field1
+        // B48.151: mark only correlated, typed scalar readback in this generation.
+        if ((probe.key in b48150PrimarySetKeys || probe.key == "hdrState") && setterReadback != null) {
+            b48151InputGetAt[probe.key] = android.os.SystemClock.elapsedRealtime()
+            Log.i("B48150InputSet", "BASELINE_FRESH key=${probe.key} generation=$inputExtendedGeneration type=0x${messageType.toString(16)} raw=$raw")
+        }
         appendEvent("TCS20.03.6.10 EXT INPUT RX label=${probe.label} cmd=0x${probe.commandId.toString(16).uppercase()} response=0x${messageType.toString(16).uppercase()} local=$local field1=${field1 ?: -1} raw=$raw")
-        confirmPendingInputSetter(probe.key, field1)
+        confirmPendingInputSetter(probe.key, setterReadback)
+        // Source 0 is HDMI. SDI-specific packed option lists are not needed on HDMI.
+        // Never remove already processed indices, and preserve diagnostic scans.
+        if (probe.key == "source" && field1 == 0 && b48145InputRunProbes.none { it.key == "changeId" }) {
+            val old = b48145InputRunProbes
+            b48145InputRunProbes = old.take(inputExtendedIndex + 1) +
+                old.drop(inputExtendedIndex + 1).filterNot { it.key in setOf("sdiLink", "activeSdiSource", "inputRange") }
+            Log.i("B48181Input", "HDMI_FAST_PLAN count=${b48145InputRunProbes.size}")
+        }
 
         if (probe.key == "changeId") {
             val token = "${messageType.toString(16)}:$raw"
@@ -3731,7 +4154,7 @@ class GattClient(context: Context) {
         inputExtendedVariant = 1
         inputExtendedActive = null
         publishExtendedInput(true, false, "Reading Input details...")
-        mainHandler.postDelayed({ queueExtendedInputProbe() }, 25L)
+        b48163ScheduleInputProbe(25L)
         return true
     }
 
@@ -4093,7 +4516,7 @@ class GattClient(context: Context) {
             }
         }
 
-        confirmPendingInputSetter(probe.key, value)
+        if (probe.key != "hdrState" && probe.key != "source") confirmPendingInputSetter(probe.key, value)
         _inputOutputRawHex.value = body.toHex()
 
         appendEvent(
@@ -4133,7 +4556,7 @@ class GattClient(context: Context) {
         )
         publishInputCodecCollector(running = false, source = "input-complete")
         pendingInputSetter?.let { pending ->
-            if (pending.key == "source" || pending.key == "hdrState") {
+            if (pending.key == "source") {
                 if (pending.mismatchCount < inputSetterMaxMismatchRetries) {
                     appendEvent(
                         "TCS20.03.7 INPUT SET SETTLE RETRY key=${pending.key} " +
@@ -7983,6 +8406,134 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         return accepted
     }
 
+    private fun b48170FinishOutputAttempt(attempt: B48170OutputAttempt, status: String, matched: Boolean) {
+        if (b48170OutputAttempt !== attempt) return
+        if (!matched) b48170AttemptGeneration = _outputPageRxGenerationR23.value
+        Log.i("B48170OutputSet", "RESULT key=${attempt.key} target=${attempt.target} matched=$matched generation=${_outputPageRxGenerationR23.value} status=$status")
+        b48170OutputAttempt = null
+        _b48170OutputStatus.value = status
+        _b48170OutputBusy.value = false
+    }
+
+    private fun b48170ScheduleOutputReadback(attempt: B48170OutputAttempt) {
+        mainHandler.postDelayed({
+            if (b48170OutputAttempt !== attempt) return@postDelayed
+            if (android.os.SystemClock.elapsedRealtime() >= attempt.deadline ||
+                !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available) {
+                b48170FinishOutputAttempt(attempt, "Readback incomplete; refresh before another SET", false)
+                return@postDelayed
+            }
+            // Only GET after the existing shared owner releases; never clear or preempt it.
+            if (!attempt.pageRequested && pendingRemotePacket == null && !remoteBootstrapActive &&
+                !inputCollectorRunning && !inputExtendedRunning && packetLink18.bufferedPacketSize() == 0) {
+                attempt.pageRequested = true
+                val queued = probeR20OutputPageGetLocal()
+                if (!queued) attempt.pageRequested = false
+                Log.i("B48170OutputSet", "POST_GET_REQUEST key=${attempt.key} target=${attempt.target} queued=$queued")
+            }
+            if (b48170OutputAttempt === attempt) b48170ScheduleOutputReadback(attempt)
+        }, 300L)
+    }
+
+    private fun b48170ObserveOutputPage(body: ByteArray) {
+        val generation = _outputPageRxGenerationR23.value
+        if (body.isEmpty() || _outputPageRawR19.value != body.toHex()) return
+        b48170PageAt = android.os.SystemClock.elapsedRealtime()
+        b48170PageGeneration = generation
+        val a = b48170OutputAttempt ?: return
+        if (!a.pageRequested || generation <= a.baseGeneration) return
+        val decoded = com.atomosremote.nativeapp.output.OutputPageWireDecoder.decode(body.toHex())
+        val actual = if (decoded.valid) decoded.fields.singleOrNull { it.number == a.field && it.wireType == 0 }
+            ?.value?.removePrefix("uint=")?.toIntOrNull() else null
+        Log.i("B48170OutputSet", "POST_GET key=${a.key} target=${a.target} actual=$actual generation=$generation raw=${body.toHex()}")
+        val matched = actual == a.target
+        b48170FinishOutputAttempt(a, if (matched) "Fresh GET matches target; verify recorder" else "Fresh GET differs; refresh before another SET", matched)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b48170TryOutputSet(key: String, target: Int, generation: Int): Boolean {
+        // Official Mac handlers: SDILinkTypeChanged: -> 0x00E4 enum;
+        // HDMITimecodeTapped: -> 0x00D7 bool; Output picker constructors
+        // DownscaleStateSet 0x00D3 and DciCropStateSet 0x00D5 (enum field 1).
+        // New options require a freshly reported capability list; no forced SET.
+        val command = when (key) {
+            "sdi3gType" -> 0x00E4
+            "timecode" -> 0x00D7
+            "downscale" -> 0x00D3
+            "crop" -> 0x00D5
+            else -> return false
+        }
+        val field = when (key) { "sdi3gType" -> 11; "timecode" -> 6; "downscale" -> 4; else -> 5 }
+        val validTargets = if (key == "timecode") 0..1 else 0..2
+        fun block(reason: String): Boolean {
+            if (!_b48170OutputBusy.value) _b48170OutputStatus.value = "SET blocked: $reason"
+            Log.i("B48170OutputSet", "BLOCK key=$key target=$target generation=$generation reason=$reason")
+            return false
+        }
+        if (target !in validTargets) return block("invalid target")
+        if (b48170OutputAttempt != null || _b48170OutputBusy.value) return block("another Output SET pending")
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            remoteBootstrapActive || inputCollectorRunning || inputExtendedRunning || pendingInputSetter != null ||
+            pendingRemotePacket != null || packetLink18.bufferedPacketSize() != 0) return block("transport busy or disconnected")
+        if (generation != _outputPageRxGenerationR23.value || generation != b48170PageGeneration ||
+            android.os.SystemClock.elapsedRealtime() - b48170PageAt !in 0L..120000L ||
+            generation <= b48170AttemptGeneration) return block("fresh Output page required")
+        val page = com.atomosremote.nativeapp.output.OutputPageWireDecoder.decode(_outputPageRawR19.value)
+        if (!page.valid) return block("invalid page")
+        fun scalar(n: Int): Int? = page.fields.singleOrNull { it.number == n && it.wireType == 0 }
+            ?.value?.removePrefix("uint=")?.toIntOrNull()
+        val current = scalar(field)
+        if (current == null || current !in validTargets || current == target)
+            return block("current state missing or already selected")
+        if (key == "sdi3gType" && scalar(2) != 1) return block("SDI output not valid")
+        if (key == "timecode" && scalar(14) != 1) return block("recorder reports timecode not changeable")
+        if (key == "downscale" || key == "crop") {
+            val optionField = if (key == "downscale") 16 else 15
+            val raw = page.fields.singleOrNull { it.number == optionField && it.wireType == 2 }
+                ?.value?.substringAfter("hex=", "") ?: return block("recorder options missing")
+            val nested = com.atomosremote.nativeapp.output.OutputPageWireDecoder.decode(raw)
+            val packed = if (nested.valid) nested.fields.singleOrNull()?.takeIf { it.number == 1 && it.wireType == 2 }
+                ?.value?.substringAfter("hex=", "") else null
+            if (packed.isNullOrEmpty() || packed.length % 2 != 0) return block("invalid recorder options")
+            val supported = packed.chunked(2).map { it.toIntOrNull(16) ?: -1 }
+            if (supported.any { it !in 0..2 } || target !in supported) return block("target not reported available")
+        }
+        val a = B48170OutputAttempt(key, field, target, generation, android.os.SystemClock.elapsedRealtime() + 25000L)
+        b48170AttemptGeneration = generation
+        b48170OutputAttempt = a
+        _b48170OutputBusy.value = true
+        _b48170OutputStatus.value = "Applying $key; waiting for fresh Output GET"
+        Log.i("B48170OutputSet", "BASELINE key=$key current=$current target=$target generation=$generation cmd=0x${command.toString(16)}")
+        val purpose = "remote-b48170-output-set:$key:$target"
+        val queued = if (key == "timecode") enqueueOfficialRemoteCommandProtoBool1(command, target == 1, purpose, "Output HDMI Timecode")
+            else enqueueOfficialRemoteCommandProtoExplicitVarint1(command, target, purpose, when (key) {
+                "downscale" -> "Output Downscale"; "crop" -> "Output DCI Crop"; else -> "Output SDI 3G Type"
+            })
+        Log.i("B48170OutputSet", "SET_QUEUED key=$key target=$target cmd=0x${command.toString(16)} queued=$queued")
+        if (!queued) b48170FinishOutputAttempt(a, "SET queue failed; refresh before retry", false)
+        else b48170ScheduleOutputReadback(a)
+        return queued
+    }
+
+    // B48.149: explicit, local, empty-payload AppPolling GETs. No automatic
+    // refresh and no SET. Use existing PacketLink admission, never preempt.
+    @SuppressLint("MissingPermission")
+    fun b48149ReadMappingPage(kind: String): Boolean {
+        val command = when (kind) {
+            "input" -> REMOTE_APP_POLLING_INPUT_PAGE_GET
+            "summary" -> REMOTE_APP_POLLING_INPUT_OUTPUT_SUMMARY_GET
+            else -> return false
+        }
+        if (pendingRemotePacket != null || inputCollectorRunning || inputExtendedRunning ||
+            remoteBootstrapActive || !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available) return false
+        val accepted = queueOfficialLutGetter(
+            commandId = command, expectedResponseId = command, proto = byteArrayOf(),
+            purpose = "remote-b48149-mapping-page-$kind", label = "B48.149 $kind page GET"
+        )
+        Log.i("B48149Mapping", "PAGE_GET kind=$kind cmd=0x${command.toString(16)} local=true queued=$accepted")
+        return accepted
+    }
+
     // OUTPUT R17: macOS Output.Get constructor disassembly correlates its
     // immediates (D3/D5/D7) with the proven GET = immediate-1, RX = immediate-2
     // pattern (DE/DD/DC, E0/DF/DE, E2/E1/E0). These wire IDs are CANDIDATES
@@ -8733,7 +9284,9 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         // R8 sent 0x00DD / 0x00E7 / 0x00E3 as local=false without typed output
         // confirmation. Other Input/Monitor/LUT GETs remain on their original
         // routes. This is a TEST, not proof of the macOS constructor locality.
-        val outputR9LocalGetProbe = purpose == "remote-output-hdr-enable-get" ||
+        val outputR9LocalGetProbe = purpose == "remote-b48149-mapping-page-input" ||
+            purpose == "remote-b48149-mapping-page-summary" ||
+            purpose == "remote-output-hdr-enable-get" ||
             purpose == "remote-lut-output-available-get" ||
             purpose == "remote-lut-output-get" ||
             purpose == "remote-lut-output-verify" ||
@@ -9881,18 +10434,714 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
      * SwiftProtobuf omits scalar enum value zero, so bitDepth=0 is represented by
      * an absent field #2. Hardware state is updated only by 0x013A readback.
      */
+    // B48.80: numeric Video.CodecType cases verified in the official Mac 1.2.5
+    // executable's enum name/value table (x86_64 0x100114E96..0x100115209).
+    // This is the wire enum, NOT zero-based picker order or a compact array index.
     private fun codecRemoteWireValue(codec: Int): Int? = when (codec) {
-        in 1..10 -> codec - 1
-        12 -> 10
-        in 13..19 -> codec - 2
+        in 1..5 -> codec                  // ProRes 422 variants
+        in 6..9 -> codec + 4              // DNxHD 10..13
+        10 -> 21                           // CinemaDNG
+        in 11..12 -> codec + 19           // ProRes RAW 30..31
+        in 13..15 -> codec + 27           // H.264 40..42
+        in 16..19 -> codec + 34           // H.265 50..53
         else -> null
     }
 
     private fun codecLogicalFromWire(wire: Int): Int? = when (wire) {
-        in 0..9 -> wire + 1
-        10 -> 12
-        in 11..17 -> wire + 2
+        in 1..5 -> wire
+        in 10..13 -> wire - 4
+        21 -> 10
+        in 30..31 -> wire - 19
+        in 40..42 -> wire - 27
+        in 50..53 -> wire - 34
         else -> null
+    }
+
+    /** B48.104 one-stage ProRes 422 -> ProRes 422 HQ profile pilot.
+     * Preserves B48.103 GET and B48.99 verified Pre-roll sender byte-for-byte.
+     * This is EXPERIMENTAL: previous H.265 0x013F Android SETs were rejected.
+     * Uses the EXISTING NonRebootCodecProfileSet serializer unchanged.
+     * No alternate route, no fallback, and no automatic SET retry/restore.
+     */
+    private var b48104ProRes422HqQueuedThisGattLifetime = false
+
+    @SuppressLint("MissingPermission")
+    fun b48104OneProRes422To422Hq(expectedGetRun: Int): Boolean {
+        val get = _b4846CodecGetAll.value
+        val ready = !b48104ProRes422HqQueuedThisGattLifetime && expectedGetRun > 0 &&
+            get.runId == expectedGetRun && !get.running && get.completed == get.total &&
+            get.fieldStatus["currentCodec"] == "RX_APP_DECODED" &&
+            _codecHardwareProfile.value == (3 to 0) &&
+            b4880CapabilityRunId == expectedGetRun && 4 in b4880CapabilityRawIds &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available
+        if (!ready) {
+            appendEvent("B48104 PROFILE_NO_TX target=ProRes422HQ4 expectedRun=$expectedGetRun " +
+                "liveRun=${get.runId} current=${_codecHardwareProfile.value} " +
+                "capabilityRun=$b4880CapabilityRunId raw4Advertised=${4 in b4880CapabilityRawIds} " +
+                "previouslyQueued=$b48104ProRes422HqQueuedThisGattLifetime")
+            return false
+        }
+        // One user-authorized profile attempt only. Existing sender serializes
+        // B48.105: exact same raw4/depth0/0x013F protobuf; test only the E8
+        // route, because B48.104 E0 yielded no application-level SET response.
+        // This is an isolated diagnostic, NOT a verified Mac outgoing packet.
+        val queued = sendOfficialCodecProfile(codec = 4, bitDepth = 0)
+        if (queued) b48104ProRes422HqQueuedThisGattLifetime = true
+        appendEvent("B48104 PRORES_PROFILE_ONE_SHOT targetRaw=4 bitDepth=0 " +
+            "previousRaw=3 opcode=0x013F proto=0804 local=true_B48105_ProRes_only queued=$queued " +
+            "expectedRun=$expectedGetRun noRetry=true physicalAndFreshGetRequired=true")
+        return queued
+    }
+
+    /** B48.106: recorder-confirmed E8 0x013F normal picker route.
+     * The ProRes 422 -> 422 HQ (raw 3 -> 4) A/B had 0x813F code 2,
+     * fresh 0x8643 field3 4 and a physical 422 HQ check in B48.105.
+     * Reuse the ROUTE for other same-family profiles only as independently
+     * hardware-verifiable trials. No cross-family / color / format SETs.
+     * B48.107: same-family ProRes RAW Standard/HQ test is allowed ONLY after a
+     * fresh current RAW 0x8643 GET; H.265 after CmdError(0) is held.
+     * RAW is a new, experimental family: codec capability advertisement is NOT
+     * proof of usable RAW input or activation; never switch into RAW by SET.
+     * One user-initiated TX per NEW, completed 0x8643 GET run. The previous
+     * SET must have been observed as the current hardware tuple and the
+     * operator must physically confirm it before another SET is admitted.
+     */
+    /**
+     * B48.110 ONLY: H.265 MQ(raw 51) -> HQ(raw 52), depth0, one pilot.
+     * The previous HQ52 -> LQ50 Android attempt returned CmdError(0).
+     * That failed transition is NEVER replayed here. Mac 0x813F CmdOk(2)
+     * demonstrates recorder support but does not expose complete Mac TX bytes.
+     * All other H.265 targets stay blocked until independently proven.
+     * This does not modify B48.107 ProRes/DNxHD/RAW setters or their gates.
+     */
+    fun b48110H265MqToHqGateReason(expectedGetRun: Int, targetLogical: Int, targetDepth: Int): String {
+        if (B48110H265PilotLedger.queued) return "B48110_H265_ONE_SET_ALREADY_QUEUED_THIS_APP_PROCESS"
+        if (targetLogical != 18 || targetDepth != 0)
+            return "B48110_ONLY_MQ51_TO_HQ52_DEPTH0_ALLOWED"
+        if (_codecHardwareProfile.value != (17 to 0))
+            return "B48110_PHYSICAL_CURRENT_H265_MQ51_DEPTH0_GET_REQUIRED"
+        val snapshot = _b4846CodecGetAll.value
+        if (expectedGetRun <= 0 || snapshot.runId != expectedGetRun || snapshot.running ||
+            snapshot.completed != snapshot.total || snapshot.fieldStatus["currentCodec"] != "RX_APP_DECODED")
+            return "B48110_FRESH_COMPLETED_CODEC_GET_REQUIRED"
+        if (b4880CapabilityRunId != expectedGetRun || 52 !in b4880CapabilityRawIds)
+            return "B48110_TARGET_HQ52_NOT_IN_SAME_RUN_CAPABILITIES"
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available)
+            return "B48110_REMOTE_NOT_READY"
+        if (pendingRemotePacket != null || (!packetLink18Primed && !packetLink18.peerCredit()))
+            return "B48110_PACKETLINK_NOT_IDLE"
+        return "READY"
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b48110OneH265MqToHq(expectedGetRun: Int, targetLogical: Int, targetDepth: Int): Boolean {
+        val reason = b48110H265MqToHqGateReason(expectedGetRun, targetLogical, targetDepth)
+        if (reason != "READY") {
+            appendEvent("B48110 H265_NO_TX reason=$reason target=$targetLogical/$targetDepth run=$expectedGetRun")
+            return false
+        }
+        if (!canQueueOfficialCodecCommand(18, 0)) {
+            appendEvent("B48110 H265_NO_TX reason=NATIVE_IDLE_GUARD")
+            return false
+        }
+        // This is the existing, hardware-confirmed E8 envelope, with ONLY a
+        // new H.265 tuple. No fallback opcode, route, bit depth or second SET.
+        val proto = buildRecordCodecProfileProto(codecWire = 52, bitDepth = 0)
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET,
+            proto = proto,
+            purpose = "remote-codec-profile-set:18:0",
+            label = "B48.110 H.265 MQ to HQ single pilot",
+            local = true
+        )
+        if (queued) B48110H265PilotLedger.queued = true
+        android.util.Log.i("B48111H265Tx", "ONE_MQ_TO_HQ queued=$queued " +
+            "opcode=0x013F wire=52 bitDepth=0 proto=${proto.toHex()} " +
+            "purpose=remote-codec-profile-set:18:0 noAutoRetry=true")
+        appendEvent("B48110 H265_ONE_PILOT fromWire=51 targetWire=52 logical=17->18 " +
+            "bitDepth=0 opcode=0x013F route=E8 proto=${proto.toHex()} queued=$queued " +
+            "GET_run=$expectedGetRun onePerAppProcess=true noRetry=true physicalVerifyRequired=true")
+        return queued
+    }
+
+    /**
+     * B48.118 H.265-only capability-gated, operator-confirmed one-shot trial.
+     * The outgoing E8/0x013F codec SET remains the same unverified Android
+     * serializer. This is not a recorder-verified H.265 solution. Do not
+     * repeat already rejected MQ51->HQ52 or HQ52->LQ50 transitions.
+     * Preserve other codec families and the known-good Pre-roll 0x0136 path.
+     */
+    fun b48118H265FourProfileGateReason(expectedRun: Int, targetLogical: Int, targetDepth: Int): String {
+        if (B48110H265PilotLedger.queued) return "B48118_H265_ONE_TX_ALREADY_QUEUED_THIS_PROCESS"
+        if (targetLogical !in 16..19) return "B48118_TARGET_NOT_H265_LQ_MQ_HQ_XQ"
+        if (targetDepth !in 0..2) return "B48118_INVALID_COLOR_VALUE"
+        val current = _codecHardwareProfile.value ?: return "B48118_CURRENT_CODEC_GET_REQUIRED"
+        if (current.first !in 16..19) return "B48118_CURRENT_MUST_BE_H265"
+        if (targetLogical == current.first) return "B48118_ALREADY_SELECTED"
+        if (targetDepth != current.second) return "B48118_COLOR_CHANGE_NOT_PART_OF_PROFILE_SET"
+        // Both exact pairs were rejected by Android application-level 0x813F CmdError.
+        if ((current.first == 17 && targetLogical == 18) ||
+            (current.first == 18 && targetLogical == 16))
+            return "B48118_PREVIOUS_CMDERROR_EXACT_PAIR_HELD"
+        val snap = _b4846CodecGetAll.value
+        if (expectedRun <= 0 || snap.runId != expectedRun || snap.running ||
+            snap.completed != snap.total || snap.fieldStatus["currentCodec"] != "RX_APP_DECODED")
+            return "B48118_FRESH_COMPLETE_CODEC_GET_REQUIRED"
+        val wire = codecRemoteWireValue(targetLogical) ?: return "B48118_INVALID_CODEC_ENUM"
+        if (wire !in 50..53) return "B48118_INVALID_H265_WIRE_ID"
+        if (b4880CapabilityRunId != expectedRun || wire !in b4880CapabilityRawIds)
+            return "B48118_TARGET_NOT_ADVERTISED_IN_THIS_GET"
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available)
+            return "B48118_REMOTE_NOT_READY"
+        if (pendingRemotePacket != null || (!packetLink18Primed && !packetLink18.peerCredit()))
+            return "B48118_PACKETLINK_NOT_IDLE"
+        return "READY"
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b48118OneH265ProfileSet(expectedRun: Int, targetLogical: Int, targetDepth: Int): Boolean {
+        val reason = b48118H265FourProfileGateReason(expectedRun, targetLogical, targetDepth)
+        if (reason != "READY") {
+            android.util.Log.w("B48118H265Gate", "NO_TX reason=$reason target=$targetLogical/$targetDepth run=$expectedRun")
+            appendEvent("B48118 H265_NO_TX reason=$reason target=$targetLogical/$targetDepth")
+            return false
+        }
+        if (!canQueueOfficialCodecCommand(targetLogical, targetDepth)) {
+            android.util.Log.w("B48118H265Gate", "NO_TX reason=NATIVE_IDLE_GUARD target=$targetLogical/$targetDepth")
+            return false
+        }
+        val from = _codecHardwareProfile.value ?: return false
+        val wire = codecRemoteWireValue(targetLogical) ?: return false
+        val proto = buildRecordCodecProfileProto(wire, targetDepth)
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET,
+            proto = proto,
+            purpose = "remote-codec-profile-set:$targetLogical:$targetDepth",
+            label = "B48.118 H.265 one-shot ${codecProfileLabel(targetLogical)}",
+            local = true
+        )
+        // B48.110 static ledger is shared so a second H.265 attempt in this app
+        // lifetime is impossible even if the ACK is CmdError or times out.
+        if (queued) B48110H265PilotLedger.queued = true
+        android.util.Log.i("B48118H265Tx", "ONE_SHOT from=$from targetLogical=$targetLogical " +
+            "targetWire=$wire depth=$targetDepth opcode=0x013F route=E8 " +
+            "proto=${proto.toHex()} queued=$queued noAutoRetry=true " +
+            "freshGETAndPhysicalVerifyRequired=true")
+        appendEvent("B48118 H265_ONE_PROFILE_SET from=$from target=$targetLogical/$targetDepth " +
+            "wire=$wire proto=${proto.toHex()} queued=$queued noRetry=true")
+        return queued
+    }
+
+    /** B48.121 codec trial channel. This is NOT a verified H.265 wire fix.
+     * 27 Nov Mac returned successful 0x813F and 0x8643 for H265 profiles 50..53
+     * and color0..2, but its outgoing ATT TX was redacted. Keep Android's
+     * existing 0x013F/E8 serializer unchanged and require human ONE-shot.
+     * No auto retry, no command chaining, no guessed 0x013B fallback.
+     */
+    private var b48121LastCodecTrialGetRun = -1
+    private var b48121LastCodecTrialTarget: Pair<Int, Int>? = null
+    // B48.123: only H265_PROFILE (not Color/Family) may re-arm after its
+    // correlated 0x813F CmdOkNoReboot (2) AND a later completed 0x8643
+    // matching the exact requested codec+depth. Neither ATT status=0 nor
+    // an operator checkbox alone substitutes for ACK+new matching GET.
+    // All commands remain manual, one at a time. No background retries.
+    private var b48123H265LastTarget: Pair<Int, Int>? = null
+    private var b48123H265LastAck2: Boolean = false
+    // B48.131: Family change is complete only after a correlated ACK5 -> ACK1
+    // and a later complete fresh 0x8643 GET of the NEW family. The recorder
+    // may select a different default profile within that family.
+    private var b48131FamilyAck1Target: Pair<Int, Int>? = null
+    private var b48131FamilySourceKey: Int = 0
+    // B48.132: Recorder CmdError(0) is a completed rejected family SET,
+    // not a successful new family. The old shared last-trial ledger must not
+    // permanently block a DIFFERENT family after a fresh unchanged GET.
+    private var b48132FailedFamilyTarget: Pair<Int, Int>? = null
+    private var b48132FailedFamilySource: Pair<Int, Int>? = null
+    private var b48132FailedFamilyAck0: Boolean = false
+    // B48.136: observational manual Family attempt identifier. NEVER send
+    // commands from this ledger. Used for all ACK, restart and GET evidence.
+    private var b48136FamilyAttemptSeq = 0
+    private var b48136FamilyLastAttempt: Pair<Int, Int>? = null
+    private var b48136FamilyLastSource: Pair<Int, Int>? = null
+    // B48.133: a family selection may advertise several profile IDs.
+    // A correlated recorder CmdError(0) rules out only the attempted tuple
+    // for this SOURCE codec state, not all targets in that family.
+    // Alternate advertised profile is tried ONLY on the operator's next tap.
+    private val b48133RejectedFromSource = mutableMapOf<Pair<Int, Int>, MutableSet<Pair<Int, Int>>>()
+    fun b48133FamilyCandidateRejected(source: Pair<Int, Int>, target: Pair<Int, Int>): Boolean =
+        b48133RejectedFromSource[source]?.contains(target) == true
+
+    /** Read-only status check. This NEVER sends recorder commands. */
+    fun b48131FamilySwitchVerified(expectedGetRun: Int): Boolean {
+        val target = b48131FamilyAck1Target ?: return false
+        val current = _codecHardwareProfile.value ?: return false
+        val snap = _b4846CodecGetAll.value
+        val actualFamily = b48121ActionFamily(current.first)
+        return b48130FamilyRestartSent && b48121LastCodecTrialTarget == target &&
+            actualFamily != 0 && actualFamily == b48121ActionFamily(target.first) &&
+            actualFamily != b48131FamilySourceKey &&
+            expectedGetRun > b48121LastCodecTrialGetRun &&
+            snap.runId == expectedGetRun && !snap.running &&
+            snap.completed == snap.total &&
+            snap.fieldStatus["currentCodec"] == "RX_APP_DECODED" &&
+            b4880CapabilityRunId == expectedGetRun
+    }
+
+    private fun b48121ActionFamily(logical: Int): Int = when (logical) {
+        in 1..5 -> 1     // ProRes, no RAW
+        in 6..9 -> 2     // DNxHD
+        in 11..12 -> 5   // ProRes RAW, license state is not assumed
+        in 13..15 -> 3   // H264
+        in 16..19 -> 4   // H265
+        else -> 0
+    }
+
+    fun b48121CodecTrialGateReason(
+        expectedGetRun: Int, action: String, targetLogical: Int, targetDepth: Int,
+        previousPhysicalConfirmed: Boolean
+    ): String {
+        if (action !in setOf("H265_PROFILE", "H265_COLOR", "FAMILY"))
+            return "B48121_UNSUPPORTED_ACTION"
+        val current = _codecHardwareProfile.value ?: return "B48121_FRESH_CODEC_REQUIRED"
+        val currFamily = b48121ActionFamily(current.first)
+        val targetFamily = b48121ActionFamily(targetLogical)
+        if (targetDepth !in 0..2 || current.second !in 0..2)
+            return "B48121_COLOR_ENUM_NOT_VALIDATED"
+        val allowedByAction = when (action) {
+            "H265_PROFILE" -> currFamily == 4 && targetFamily == 4 &&
+                targetLogical != current.first && targetDepth == current.second
+            "H265_COLOR" -> currFamily == 4 && targetLogical == current.first &&
+                targetDepth != current.second
+            // Family options are picked from the same fresh advertised
+            // capability list as the Profile sheet. Do not restrict a valid
+            // family to ONE hardcoded default profile. This does not authorize
+            // an unadvertised wire enum or a codec SET during recorder busy.
+            "FAMILY" -> currFamily != 0 && targetFamily != 0 &&
+                targetFamily != currFamily && targetLogical in 1..19 &&
+                targetLogical != 10 && targetDepth in 0..2
+            else -> false
+        }
+        if (!allowedByAction) return "B48121_ACTION_TUPLE_OR_RAW_SWITCH_NOT_ALLOWED"
+        val snapshot = _b4846CodecGetAll.value
+        if (expectedGetRun <= 0 || snapshot.runId != expectedGetRun || snapshot.running ||
+            snapshot.completed != snapshot.total ||
+            snapshot.fieldStatus["currentCodec"] != "RX_APP_DECODED")
+            return "B48121_FRESH_COMPLETE_CODEC_GET_REQUIRED"
+        val wire = codecRemoteWireValue(targetLogical) ?: return "B48121_TARGET_WIRE_MISSING"
+        if (b4880CapabilityRunId != expectedGetRun || wire !in b4880CapabilityRawIds)
+            return "B48121_TARGET_NOT_ADVERTISED_SAME_RUN"
+        // B48.123: the same recorder has now physically confirmed HQ52 -> LQ50
+        // via 0x013F proto 08 32 10 00, ACK2, fresh 0x8643 raw50. Earlier
+        // B48.121 forced a new process even after successful ACK+matching GET.
+        // H265_PROFILE ONLY may continue with another manual profile selection
+        // after such proof. Color, Family and other codec guards are untouched.
+        // Never re-arm after CmdError, missing ACK, stale GET or mismatch.
+        val previous = b48121LastCodecTrialTarget
+        if (previous != null) {
+            val previousMatchesNewGet = expectedGetRun > b48121LastCodecTrialGetRun &&
+                current == previous
+            val h265AckAndReadbackMatched = action == "H265_PROFILE" &&
+                b48123H265LastTarget == previous && b48123H265LastAck2 &&
+                previousMatchesNewGet
+            // B48.131: Family is allowed again after a real post-reboot
+            // RecordPage GET establishes target FAMILY, not necessarily the
+            // initially requested default compression profile/depth.
+            val familyRestartVerified = b48131FamilySwitchVerified(expectedGetRun)
+            // A family switch may be rejected by the recorder (e.g. RAW when
+            // input is not compatible). Once correlated CmdError(0) and a NEW
+            // complete GET still show the same pre-attempt family/tuple, the
+            // operator can manually select another advertised family.
+            // The failed codec is NEVER shown as selected or auto-retried.
+            val familyRejectedThenReadbackUnchanged = action == "FAMILY" &&
+                b48132FailedFamilyAck0 && b48132FailedFamilyTarget == previous &&
+                b48132FailedFamilySource == current &&
+                expectedGetRun > b48121LastCodecTrialGetRun
+            val previousManuallyVerified = previousMatchesNewGet && previousPhysicalConfirmed
+            // B48.136 FAMILY-ONLY: after EVERY manually queued attempt, a NEW
+            // completed 0x8643 GET is sufficient to admit another MANUAL family
+            // selection, even after ACK5 + rejected reboot, CmdError0 or timeout.
+            // Previous Codec/Profile/Color one-shot proof rules stay untouched.
+            // The regular transport pendingPacket/peerCredit guard below still
+            // guarantees only ONE in-flight command; NO automatic SET retry.
+            val b48136RepeatFamilyReady = action == "FAMILY" &&
+                expectedGetRun > b48121LastCodecTrialGetRun &&
+                b48135RebootQueueTarget == null
+            if (b48136RepeatFamilyReady) {
+                android.util.Log.i("B48136FamilyAttempt", "MANUAL_REARM " +
+                    "lastSeq=$b48136FamilyAttemptSeq previous=$previous current=$current " +
+                    "newGetRun=$expectedGetRun lastSetRun=$b48121LastCodecTrialGetRun " +
+                    "rebootStage=${_b48135FamilyRebootStage.value} " +
+                    "previousPhysicalConfirmed=$previousPhysicalConfirmed oneInFlightOnly=true")
+            }
+            if (!h265AckAndReadbackMatched && !familyRestartVerified &&
+                !familyRejectedThenReadbackUnchanged && !previousManuallyVerified &&
+                !b48136RepeatFamilyReady) {
+                return if (action == "H265_PROFILE" && b48123H265LastTarget == previous)
+                    "B48123_WAIT_H265_ACK2_AND_FRESH_MATCHING_CODEC_GET"
+                else if (b48131FamilyAck1Target == previous)
+                    "B48131_WAIT_POST_REBOOT_MATCHING_FAMILY_GET"
+                else "B48121_PREVIOUS_TRIAL_NOT_GET_AND_PHYSICALLY_VERIFIED"
+            }
+            if (familyRestartVerified) {
+                android.util.Log.i("B48131FamilyCycle", "REARM_VERIFIED prevTarget=$previous " +
+                    "actual=$current run=$expectedGetRun nextAction=$action manualTapRequired=true")
+            }
+            if (familyRejectedThenReadbackUnchanged) {
+                android.util.Log.i("B48132FamilyCycle", "REARM_AFTER_CMDERROR0 " +
+                    "failed=$previous source=$current getRun=$expectedGetRun " +
+                    "nextTarget=$targetLogical/$targetDepth nextManualTap=true")
+            }
+        }
+        if (action == "FAMILY" && b48135RebootQueueTarget != null)
+            return "B48136_RESTART_QUEUED_WAIT_FOR_TERMINAL_RESPONSE"
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available)
+            return "B48121_REMOTE_NOT_READY"
+        if (pendingRemotePacket != null || (!packetLink18Primed && !packetLink18.peerCredit()))
+            return "B48121_PACKETLINK_NOT_IDLE"
+        return "READY"
+    }
+
+    /** B48.122 H.265 / family *trial* serializer.
+     * B48.121 Android confirmed H.265 0->1 and 1->2 when field 2 was present;
+     * H.265 2->0 and HQ->LQ depth0 sent WITHOUT field 2 and got CmdError.
+     * Explicit zero (10 00) tests field PRESENCE as the differentiator.
+     * Keep the shared buildRecordCodecProfileProto for all already-working
+     * ProRes, DNxHD and RAW flows byte-exact and unchanged.
+     * This is a hardware hypothesis until recorder ACK + fresh GET match.
+     */
+    private fun b48122CodecTupleWithExplicitColor(codecWire: Int, color: Int): ByteArray {
+        require(codecWire in 1..53 && color in 0..2)
+        val out = ByteArrayOutputStream()
+        out.write(0x08)
+        out.writeUnsignedVarint(codecWire)
+        out.write(0x10)
+        out.writeUnsignedVarint(color) // even zero: 0x10 0x00
+        return out.toByteArray()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b48121SetCodecTrialOnce(
+        expectedGetRun: Int, action: String, targetLogical: Int, targetDepth: Int,
+        previousPhysicalConfirmed: Boolean
+    ): Boolean {
+        val gate = b48121CodecTrialGateReason(expectedGetRun, action, targetLogical,
+            targetDepth, previousPhysicalConfirmed)
+        if (gate != "READY") {
+            android.util.Log.w("B48121CodecGate", "NO_TX action=$action reason=$gate " +
+                "target=$targetLogical/$targetDepth run=$expectedGetRun")
+            return false
+        }
+        if (!canQueueOfficialCodecCommand(targetLogical, targetDepth)) {
+            android.util.Log.w("B48121CodecGate", "NO_TX action=$action reason=NATIVE_IDLE_GUARD")
+            return false
+        }
+        val wire = codecRemoteWireValue(targetLogical) ?: return false
+        val from = _codecHardwareProfile.value ?: return false
+        // B48.134 FAMILY ONLY: the successful ProRes same-family sender uses
+        // SwiftProtobuf zero omission, e.g. 422 HQ raw4 -> 08 04. The prior
+        // cross-family trial forced 10 00 even for ProRes/RAW and returned
+        // correlated 0x813F CmdError(0) from H.265 raw52. Keep byte-exact
+        // H.265 explicit-zero serializer (raw50..53) and all other CODEC
+        // operations unchanged. One manual trial; no ACK is assumed.
+        val b48134NonH265FamilyDefaultZero = action == "FAMILY" &&
+            wire !in 50..53 && targetDepth == 0
+        val proto = if (b48134NonH265FamilyDefaultZero)
+            buildRecordCodecProfileProto(wire, targetDepth)
+        else b48122CodecTupleWithExplicitColor(wire, targetDepth)
+        if (action == "FAMILY") {
+            android.util.Log.i("B48134FamilyWire", "FAMILY_PROTO_PILOT " +
+                "from=$from target=$targetLogical/$targetDepth wire=$wire " +
+                "proto=${proto.toHex()} omitZeroDepth=$b48134NonH265FamilyDefaultZero " +
+                "opcode=0x013F ACK5_NOT_ASSUMED=true restartOnlyIf_ACK5=true")
+        }
+        android.util.Log.i("B48122CodecProof", "PRE_TX action=$action from=$from " +
+            "to=$targetLogical/$targetDepth wire=$wire proto=${proto.toHex()} " +
+            "colorFieldPresent=${!b48134NonH265FamilyDefaultZero} " +
+            "explicitZero=${targetDepth == 0 && !b48134NonH265FamilyDefaultZero} " +
+            "codecFamilyTargetTuple=${action == "FAMILY"} trialOnly=true")
+        // B48.129: B48.128 FAMILY 0x013B returned code 10130 (08 92 4F),
+        // NOT a recognized CmdResponse code, with no family change. Earlier
+        // B48.127 FAMILY E8/0x013F returned TYPED 0x813F CmdOkRebootRequired
+        // (5), with no immediate change, consistent with a pending reboot.
+        // Restore ONLY the FAMILY route to the observed 0x013F command.
+        // One manually initiated SET, no automatic restart and no retry.
+        // Existing H265/ProRes/RAW compression and Color serializers unchanged.
+        val isFamilyActivation = action == "FAMILY"
+        // B48.130: re-arm a SINGLE explicit post-ACK5 operator-confirmed
+        // activation attempt per family SET; never re-use an older ACK5.
+        // Do not consume the previous verified trial if the transport queue
+        // rejects this NEW request. Reset the Family ledger ONLY after TX queued.
+        val sendCommand = REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET
+        val sendPurpose = "remote-codec-profile-set:$targetLogical:$targetDepth"
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = sendCommand,
+            proto = proto,
+            purpose = sendPurpose,
+            label = when {
+                isFamilyActivation -> "B48.129 FAMILY 0x013F ACK5 trial"
+                action == "H265_PROFILE" -> "B48.123 H265_PROFILE supervised"
+                else -> "B48.122 $action one-shot"
+            },
+            local = true
+        )
+        if (queued) {
+            if (isFamilyActivation) {
+                _b48178Activation.value = null
+                b48136FamilyAttemptSeq += 1
+                b48136FamilyLastAttempt = targetLogical to targetDepth
+                b48136FamilyLastSource = from
+                android.util.Log.i("B48136FamilyAttempt", "SET_QUEUED " +
+                    "seq=$b48136FamilyAttemptSeq from=$from target=$targetLogical/$targetDepth " +
+                    "wire=$wire proto=${proto.toHex()} opcode=0x013F getRun=$expectedGetRun " +
+                    "manualOnly=true noAutoRetry=true")
+                appendEvent("B48136 FAMILY_MANUAL_SET_QUEUED seq=$b48136FamilyAttemptSeq " +
+                    "from=$from target=$targetLogical/$targetDepth wire=$wire proto=${proto.toHex()}")
+                b48130FamilyAck5Target = null
+                b48130FamilyRestartSent = false
+                _b48135FamilyRebootPending.value = null
+                _b48135FamilyRebootStage.value = "IDLE"
+                b48135RebootQueueTarget = null
+                b48131FamilyAck1Target = null
+                b48131FamilySourceKey = b48121ActionFamily(from.first)
+                b48132FailedFamilyTarget = targetLogical to targetDepth
+                b48132FailedFamilySource = from
+                b48132FailedFamilyAck0 = false
+            }
+            b48121LastCodecTrialGetRun = expectedGetRun
+            b48121LastCodecTrialTarget = targetLogical to targetDepth
+            if (action == "H265_PROFILE") {
+                b48123H265LastTarget = targetLogical to targetDepth
+                b48123H265LastAck2 = false
+                android.util.Log.i("B48123H265Cycle", "TX_QUEUED target=$targetLogical/$targetDepth " +
+                    "from=$from getRun=$expectedGetRun awaitingAck2AndNewGet=true")
+            }
+        }
+        android.util.Log.i("B48121CodecTx", "ONE_SHOT action=$action from=$from " +
+            "target=$targetLogical/$targetDepth wire=$wire opcode=0x${sendCommand.toString(16)} route=E8 " +
+            "proto=${proto.toHex()} queued=$queued noAutoRetry=true " +
+            "macOutgoingUnverified=true explicitColorField2=true familyMayRequireReboot=$isFamilyActivation")
+        appendEvent("B48121 CODEC_TRIAL action=$action from=$from " +
+            "to=$targetLogical/$targetDepth proto=${proto.toHex()} queued=$queued " +
+            "physicalAndFreshGetRequired=true")
+        return queued
+    }
+
+    // B48.130 observational Mac flow: 0x813F CmdOkRebootRequired(5),
+    // followed by 0x813A CmdOkRebooting(1) and a real BLE reconnect.
+    // Mac outgoing 0x013A request bytes are redacted, so this ONE human-
+    // confirmed follow-up is an experimental activation candidate, not a
+    // verified reboot command. 0x013A is also catalogued CodecProfileGet.
+    private var b48130FamilyAck5Target: Pair<Int, Int>? = null
+    private var b48130FamilyRestartSent = false
+
+    // B48.135: native lifecycle-backed ACK5 signal. Unlike a Compose
+    // remember variable this survives CODEC screen close/reopen while the
+    // same app/recorder session is alive. It is NOT persisted across force-stop.
+    private val _b48135FamilyRebootPending = MutableStateFlow<Pair<Int, Int>?>(null)
+    val b48135FamilyRebootPending: StateFlow<Pair<Int, Int>?> = _b48135FamilyRebootPending
+    private val _b48135FamilyRebootStage = MutableStateFlow("IDLE")
+    val b48135FamilyRebootStage: StateFlow<String> = _b48135FamilyRebootStage
+    private var b48135RebootQueueTarget: Pair<Int, Int>? = null
+
+    // This function is called ONLY from an explicit operator tap on Restart now.
+    // Waiting for the PacketLink writer to go idle is not an automatic restart;
+    // one single 0x013A write is attempted when the guard grants admission.
+    fun b48135RequestFamilyRebootWhenIdle(targetLogical: Int, targetDepth: Int): Boolean {
+        val target = targetLogical to targetDepth
+        if (_b48135FamilyRebootPending.value != target ||
+            b48130FamilyAck5Target != target || b48130FamilyRestartSent) {
+            android.util.Log.w("B48135FamilyReboot", "NO_TX reason=ACK5_NOT_PENDING target=$target " +
+                "nativePending=${_b48135FamilyRebootPending.value}")
+            return false
+        }
+        if (b48135RebootQueueTarget != null) {
+            return b48135RebootQueueTarget == target // repeated tap cannot queue a second write
+        }
+        b48135RebootQueueTarget = target
+        _b48135FamilyRebootStage.value = "WAIT_IDLE"
+        android.util.Log.i("B48135FamilyReboot", "OPERATOR_CONFIRMED_WAIT_IDLE target=$target " +
+            "singleWrite=true timeoutMs=6500")
+        mainHandler.post { b48135DrainFamilyReboot(target, 0) }
+        return true
+    }
+
+    private fun b48135DrainFamilyReboot(target: Pair<Int, Int>, attempt: Int) {
+        if (b48135RebootQueueTarget != target) return
+        if (_b48135FamilyRebootPending.value != target ||
+            b48130FamilyAck5Target != target || b48130FamilyRestartSent) {
+            b48135RebootQueueTarget = null
+            _b48135FamilyRebootStage.value = "ACK5_EXPIRED"
+            android.util.Log.w("B48135FamilyReboot", "NO_TX reason=ACK5_EXPIRED target=$target")
+            return
+        }
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available) {
+            b48135RebootQueueTarget = null
+            _b48135FamilyRebootStage.value = "REMOTE_DISCONNECTED"
+            android.util.Log.w("B48135FamilyReboot", "NO_TX reason=REMOTE_DISCONNECTED target=$target")
+            return
+        }
+        // Existing native sender retains exact B48.130 0x013A bytes and one-shot
+        // guard. Never fall back to any alternate reboot opcode or guessed proto.
+        if (b48130ConfirmFamilyRebootOnce(target.first, target.second)) {
+            b48135RebootQueueTarget = null
+            android.util.Log.i("B48135FamilyReboot", "REBOOT_TX_QUEUED target=$target attempts=$attempt")
+            return
+        }
+        if (attempt >= 26) {
+            b48135RebootQueueTarget = null
+            _b48135FamilyRebootStage.value = "IDLE_TIMEOUT"
+            android.util.Log.w("B48135FamilyReboot", "NO_TX reason=IDLE_TIMEOUT target=$target " +
+                "retryOnlyOnNewUserTap=true")
+            return
+        }
+        mainHandler.postDelayed({ b48135DrainFamilyReboot(target, attempt + 1) }, 250L)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b48130ConfirmFamilyRebootOnce(targetLogical: Int, targetDepth: Int): Boolean {
+        val target = targetLogical to targetDepth
+        val available = b48130FamilyAck5Target == target && !b48130FamilyRestartSent &&
+            b48121LastCodecTrialTarget == target && _codecHardwareProfile.value != target
+        if (!available) {
+            android.util.Log.w("B48130FamilyReboot", "NO_TX reason=ACK5_NOT_ARMED_OR_USED target=$target " +
+                "armed=$b48130FamilyAck5Target used=$b48130FamilyRestartSent")
+            return false
+        }
+        if (!canQueueOfficialCodecCommand(targetLogical, targetDepth)) {
+            android.util.Log.w("B48130FamilyReboot", "NO_TX reason=TRANSPORT_BUSY target=$target")
+            return false
+        }
+        val wire = codecRemoteWireValue(targetLogical) ?: return false
+        // B48.136 controlled pilot: B48.135 non-H265 0x013A reboot sent
+        // 08 04 10 00 and returned typed CmdError(0), while its 0x013F
+        // family SET 08 04 returned ACK5. Match the accepted protobuf
+        // serializer for non-H265 depth0; H265 reboot bytes are unchanged.
+        val proto = if (wire !in 50..53 && targetDepth == 0)
+            buildRecordCodecProfileProto(wire, targetDepth)
+        else b48122CodecTupleWithExplicitColor(wire, targetDepth)
+        android.util.Log.i("B48136FamilyAttempt", "REBOOT_PRE_TX " +
+            "seq=$b48136FamilyAttemptSeq target=$target proto=${proto.toHex()} " +
+            "opcode=0x013A experimental=true operatorConfirmed=true")
+        android.util.Log.i("B48130FamilyReboot", "PRE_TX manualConfirm=true cmd=0x013A " +
+            "target=$target wire=$wire proto=${proto.toHex()} MacTxRedacted=true " +
+            "experimental=true expectedMacResponse=0x813A_code1")
+        val sent = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = REMOTE_RECORD_CODEC_PROFILE_GET,
+            proto = proto,
+            purpose = "remote-codec-family-reboot-confirm:$targetLogical:$targetDepth",
+            label = "B48.130 FAMILY post-ACK5 0x013A activation pilot",
+            local = true
+        )
+        if (sent) {
+            b48130FamilyRestartSent = true
+            _b48135FamilyRebootPending.value = null
+            _b48135FamilyRebootStage.value = "TX_QUEUED"
+        }
+        appendEvent("B48130 FAMILY_RESTART_CONFIRM_TX queued=$sent opcode=0x013A " +
+            "target=$target proto=${proto.toHex()} oneShot=true macRequestUnverified=true")
+        return sent
+    }
+
+    private var b48106LastSetRun = -1
+    private var b48106LastSetTarget: Pair<Int, Int>? = null
+
+    private fun b48106FamilyKey(logical: Int): Int = when (logical) {
+        in 1..5 -> 1         // ProRes
+        in 6..9 -> 2         // DNxHD
+        in 16..19 -> 3       // H.265, B48.107 hardware CmdError hold
+        in 11..12 -> 4       // ProRes RAW only when RAW is current physical family
+        else -> 0           // H.264, CinemaDNG not in this pilot
+    }
+
+    fun b48106ProfileAdvertised(getRun: Int, logical: Int): Boolean {
+        val wire = codecRemoteWireValue(logical) ?: return false
+        return getRun > 0 && b4880CapabilityRunId == getRun &&
+            wire in b4880CapabilityRawIds
+    }
+
+    fun b48106ProfileGateReason(
+        expectedRun: Int, targetLogical: Int, targetDepth: Int,
+        previousPhysicalConfirmed: Boolean
+    ): String {
+        val snapshot = _b4846CodecGetAll.value
+        val current = _codecHardwareProfile.value ?: return "MISSING_CURRENT_CODEC_GET"
+        val wire = codecRemoteWireValue(targetLogical) ?: return "INVALID_TARGET_CODEC"
+        if (targetDepth !in 0..2) return "INVALID_BIT_DEPTH"
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available)
+            return "RECORDER_NOT_CONNECTED"
+        if (expectedRun <= 0 || snapshot.runId != expectedRun || snapshot.running ||
+            snapshot.completed != snapshot.total ||
+            snapshot.fieldStatus["currentCodec"] != "RX_APP_DECODED")
+            return "FRESH_COMPLETED_CODEC_GET_REQUIRED"
+        if (b4880CapabilityRunId != expectedRun || wire !in b4880CapabilityRawIds)
+            return "TARGET_NOT_IN_CURRENT_RECORDER_CAPABILITY_LIST"
+        if (current.second != targetDepth) return "COLOR_CHANGE_HELD"
+        if (b48106FamilyKey(current.first) == 0 ||
+            b48106FamilyKey(current.first) != b48106FamilyKey(targetLogical))
+            return "CROSS_FAMILY_CHANGE_HELD"
+        if (current == (targetLogical to targetDepth)) return "ALREADY_SELECTED_ON_RECORDER"
+        // B48.106 19:21:30 HQ(52)->LQ(50) E8/013F/0832 had recorder CmdError(0).
+        // Mac official app succeeded, but its outgoing TX body was redacted.
+        // Do not repeat H.265 with guessed codec payload or fallback opcodes.
+        if (b48106FamilyKey(current.first) == 3)
+            return "H265_RECORDER_CMDERROR_0_HOLD_MAC_TX_UNVERIFIED"
+        if (b48106LastSetRun >= expectedRun)
+            return "ONE_SET_PER_FRESH_CODEC_GET_RUN"
+        b48106LastSetTarget?.let { previous ->
+            if (!previousPhysicalConfirmed)
+                return "PREVIOUS_PROFILE_PHYSICAL_CHECK_REQUIRED"
+            if (current != previous) {
+                // After testing one family the operator may change the actual
+                // codec FAMILY using physical recorder controls. It must be
+                // visible in a NEW 0x8643 GET and explicitly confirmed. No
+                // Android cross-family SET is ever sent by this method.
+                val manuallyChangedFamily = b48106FamilyKey(previous.first) != 0 &&
+                    b48106FamilyKey(current.first) != b48106FamilyKey(previous.first)
+                if (!manuallyChangedFamily)
+                    return "PREVIOUS_SET_GET_DID_NOT_MATCH_TARGET"
+            }
+        }
+        if (pendingRemotePacket != null ||
+            (!packetLink18Primed && !packetLink18.peerCredit()))
+            return "PACKETLINK_NOT_IDLE"
+        return "READY"
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b48106SetSameFamilyProfileOnce(
+        expectedGetRun: Int, targetLogical: Int, targetDepth: Int,
+        previousPhysicalConfirmed: Boolean
+    ): Boolean {
+        val reason = b48106ProfileGateReason(
+            expectedGetRun, targetLogical, targetDepth, previousPhysicalConfirmed)
+        if (reason != "READY") {
+            appendEvent("B48106 PROFILE_NO_TX target=$targetLogical/$targetDepth " +
+                "run=$expectedGetRun reason=$reason lastTarget=$b48106LastSetTarget")
+            return false
+        }
+        if (!canQueueOfficialCodecCommand(targetLogical, targetDepth)) {
+            appendEvent("B48106 PROFILE_NO_TX reason=NATIVE_IDLE_GUARD")
+            return false
+        }
+        val wire = codecRemoteWireValue(targetLogical) ?: return false
+        val proto = buildRecordCodecProfileProto(wire, targetDepth)
+        val before = _codecHardwareProfile.value
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET,
+            proto = proto,
+            purpose = "remote-codec-profile-set:$targetLogical:$targetDepth",
+            label = "Codec profile one-by-one ${codecProfileLabel(targetLogical)}",
+            local = true // E8, hardware-proven for ProRes 422 -> 422 HQ
+        )
+        if (queued) {
+            b48106LastSetRun = expectedGetRun
+            b48106LastSetTarget = targetLogical to targetDepth
+        }
+        appendEvent("B48106 PROFILE_SET_ONE_BY_ONE from=$before to=$targetLogical/$targetDepth " +
+            "wire=$wire opcode=0x013F local=true route=E8 proto=${proto.toHex()} " +
+            "queued=$queued sourceGetRun=$expectedGetRun noAutoRetry=true " +
+            "postSetGetAndPhysicalMandatory=true")
+        return queued
     }
 
     @SuppressLint("MissingPermission")
@@ -9907,18 +11156,40 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         }
         if (!canQueueOfficialCodecCommand(codec, bitDepth)) return false
         val wireCodec = codecRemoteWireValue(codec) ?: return false
+        // B48.87 only: a same-family H.265 LQ -> HQ profile pilot.
+        // A supported codec ID does not establish SET acceptance. Require an
+        // authoritative 0x8643 baseline and the same-run capability list.
+        val b4887ProfilePilot = codec == 18 && bitDepth == 0
+        if (b4887ProfilePilot && (
+                _codecHardwareProfile.value != (16 to 0) ||
+                b4880CapabilityRunId != _b4846CodecGetAll.value.runId ||
+                _b4846CodecGetAll.value.fieldStatus["currentCodec"] != "RX_APP_DECODED" ||
+                wireCodec !in b4880CapabilityRawIds)) {
+            appendEvent("B4887 PROFILE_NO_TX baseline=${_codecHardwareProfile.value} " +
+                "capabilityRun=$b4880CapabilityRunId currentRun=${_b4846CodecGetAll.value.runId} " +
+                "rawTarget=$wireCodec freshAndSupported=false")
+            return false
+        }
         val proto = buildRecordCodecProfileProto(wireCodec, bitDepth)
         val label = "Codec ${codecProfileLabel(codec)}"
+        // B48.105 discriminating A/B pilot: ProRes 422(raw3) -> 422 HQ(raw4)
+        // was E0 in B48.104 with no 0x813F reply. Probe the already-supported
+        // E8 route for THIS tuple only. All other codec SETs remain held by UI.
+        // E8 is not proven to equal official Mac outgoing ATT TX.
+        val b48105ProResE8 = codec == 4 && bitDepth == 0 &&
+            _codecHardwareProfile.value == (3 to 0)
         appendEvent(
             "TCS20.15R15 CODEC NONREBOOT SET cmd=0x${REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET.toString(16)} " +
-                "packetId=0 m_isLocal=0 logical=$codec wire=$wireCodec bitDepth=$bitDepth proto=${proto.toHex()}"
+                "packetId=0 m_isLocal=${if (b48105ProResE8) 1 else 0} " +
+                "logical=$codec wire=$wireCodec bitDepth=$bitDepth proto=${proto.toHex()} " +
+                "B48105_ROUTE_DISCRIMINATOR=${if (b48105ProResE8) "E8" else "E0_UNCHANGED"}"
         )
         return enqueueOfficialRemoteCommandProtoPayload(
             commandId = REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET,
             proto = proto,
             purpose = "remote-codec-profile-set:$codec:$bitDepth",
             label = label,
-            local = false
+            local = b48105ProResE8
         )
     }
 
@@ -9935,18 +11206,42 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         }
         if (!canQueueOfficialCodecCommand(codec, bitDepth)) return false
         val wireCodec = codecRemoteWireValue(codec) ?: return false
+        // B48.80: only the experimental H.265 HQ pilot requires an up-to-date
+        // recorder-advertised capability-list proof before TX. Other existing
+        // call paths are not changed by this diagnostic qualification.
+        if (codec == 18 && bitDepth == 0 &&
+            (b4880CapabilityRunId != _b4846CodecGetAll.value.runId ||
+                wireCodec !in b4880CapabilityRawIds ||
+                _b4846CodecGetAll.value.fieldStatus["currentCodec"] != "RX_APP_DECODED" ||
+                _codecHardwareProfile.value != (3 to 0))) {
+            appendEvent("B4880 RESTART_CODEC_NO_TX freshCapability=false raw=$wireCodec " +
+                "run=$b4880CapabilityRunId currentRun=${_b4846CodecGetAll.value.runId} " +
+                "current=${_codecHardwareProfile.value}")
+            return false
+        }
         val proto = buildRecordCodecProfileProto(wireCodec, bitDepth)
-        val label = "Restart codec ${codecProfileLabel(codec)}"
+        // B48.84 ONE human-authorized test: keep the successful E8 transport and
+        // Mac-confirmed H.265 HQ wire enum (52), but use the separate official
+        // normal-picker setter 0x013F instead of the failed 0x013B SET.
+        // For all other codec tuples preserve the previous command and routing.
+        val b4884NonRebootPilot = codec == 18 && bitDepth == 0
+        val command = if (b4884NonRebootPilot)
+            REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET else REMOTE_RECORD_CODEC_PROFILE_SET
+        val purpose = if (b4884NonRebootPilot)
+            "remote-codec-profile-set:$codec:$bitDepth" else "remote-codec-profile-activate:$codec:$bitDepth"
+        val label = if (b4884NonRebootPilot) "H.265 HQ single nonreboot pilot"
+            else "Restart codec ${codecProfileLabel(codec)}"
         appendEvent(
-            "TCS20.15R15 CODEC RESTART SET cmd=0x${REMOTE_RECORD_CODEC_PROFILE_SET.toString(16)} " +
-                "packetId=0 m_isLocal=0 logical=$codec wire=$wireCodec bitDepth=$bitDepth proto=${proto.toHex()}"
+            "B4884 CODEC SET cmd=0x${command.toString(16)} " +
+                "packetId=0 m_isLocal=1 logical=$codec wire=$wireCodec bitDepth=$bitDepth " +
+                "pilot=$b4884NonRebootPilot proto=${proto.toHex()} noAutoRetry=true"
         )
         return enqueueOfficialRemoteCommandProtoPayload(
-            commandId = REMOTE_RECORD_CODEC_PROFILE_SET,
+            commandId = command,
             proto = proto,
-            purpose = "remote-codec-profile-activate:$codec:$bitDepth",
+            purpose = purpose,
             label = label,
-            local = false
+            local = true
         )
     }
 
@@ -11278,6 +12573,7 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             0x04B9 -> Pair("DateGet", 0x04B5)
             0x04BB -> Pair("DateFormatGet", 0x04B7)
             0x04B0 -> Pair("DeviceInfoGet", 0x04B0)
+            0x0640 -> Pair("B481922ApplicationStateGet", 0x0640)
             0x044C -> Pair("TimecodeSourceGet", 0x044C) // B42.1: macOS GET candidate, AG2 RX unverified
             0x044D -> Pair("TimecodeSelectedSourceGetCandidate", 0x044D) // B44.1 read-only; macOS-derived, recorder enum unverified
             // B47.11 strict GET-only pilot, static official macOS TimecodeGet and OffsetGet links.
@@ -11285,6 +12581,13 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             // Both requests are manually triggered ONLY from Settings, no automatic refresh or retries.
             0x044F -> Pair("B4711TimecodeGetCandidate", 0x044E)
             0x0451 -> Pair("B4711OffsetGetCandidate", 0x044F)
+
+            // B48188C: manual experimental Power GET candidate.
+            // Expected response ID is bookkeeping only, not proven.
+            0x04C5 -> Pair("B48191TurboGet", 0x04C4)
+            0x04C7 -> Pair("B48191DimGet", 0x04C5)
+            0x04C9 -> Pair("B48188CCoolingGetCandidate", 0x04C6)
+            0x02C3 -> Pair("B4837MonitorOverlayEnableGetStaticCandidate", 0x02BF) // No SET on GET path.
             else -> {
                 android.util.Log.w("AtomRemoteB12", "BATCH_GET_REJECTED unmappedOpcode=$commandId; NO_TX")
                 return false
@@ -11336,6 +12639,1105 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         android.util.Log.i("AtomRemoteB12", "BATCH_GET_QUEUE_RESULT label=$label packetId=$packetId accepted=$queued typedRxUnverified=true")
         appendEvent("B12 BATCH_GET_QUEUE_RESULT label=$label packetId=$packetId accepted=$queued")
         return queued
+    }
+
+    // B48.99: PRE-ROLL ONLY, guarded two-direction operator SET. B48.98 ON
+    // 0x0136 proto 08 01 was hardware-confirmed by fresh 0x8135=On and physical.
+    // OFF 0x0136 proto 08 00 verified by 2026-11-25 fresh GET and physical check.
+    // Exactly one attempt per target state per GattClient lifetime, no retries.
+    private var b4899PrerollOnClaimed = false
+    private var b4899PrerollOffClaimed = false
+
+    @SuppressLint("MissingPermission")
+    fun b4899SetPrerollOnce(targetEnabled: Boolean): Boolean {
+        val proof = _b4846CodecGetAll.value
+        val prior = if (targetEnabled) "Off" else "On"
+        val target = if (targetEnabled) "On" else "Off"
+        val freshOpposite = proof.runId > 0 && !proof.running &&
+            proof.completed == proof.total &&
+            proof.fieldStatus["preroll"] == "RX_APP_DECODED" &&
+            proof.fieldValue["preroll"] == prior
+        val idle = _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !inputCollectorRunning && !inputExtendedRunning &&
+            !remoteBootstrapActive && pendingRemotePacket == null &&
+            pendingInputSetter == null && !operationInFlight && pendingOps.isEmpty()
+        val alreadyClaimed = if (targetEnabled) b4899PrerollOnClaimed else b4899PrerollOffClaimed
+        if (alreadyClaimed || !freshOpposite || !idle) {
+            appendEvent("B4899 PREROLL_NO_TX target=$target claimed=$alreadyClaimed " +
+                "freshOpposite=$freshOpposite idle=$idle run=${proof.runId} " +
+                "status=${proof.fieldStatus["preroll"]} value=${proof.fieldValue["preroll"]}")
+            return false
+        }
+        // Preserve verified ON and OFF bytes; both remain bounded one-shot actions;
+        // do not treat queue/transport success as physical state proof.
+        val proto = byteArrayOf(0x08, if (targetEnabled) 0x01.toByte() else 0x00.toByte())
+        if (targetEnabled) b4899PrerollOnClaimed = true else b4899PrerollOffClaimed = true
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x0136,
+            proto = proto,
+            purpose = "b4899-preroll-${if (targetEnabled) "on" else "off"}-one-shot",
+            label = "Pre-roll $target (one-shot)",
+            local = true
+        )
+        appendEvent("B4899 PREROLL_SET_REQUEST target=$target queued=$queued opcode=0x0136 " +
+            "proto=${proto.toHex()} fromRun=${proof.runId} " +
+            "POST_GET_AND_PHYSICAL_REQUIRED=true NO_AUTO_RETRY=true")
+        return queued
+    }
+
+    // B4847 codec-only GET probe coordinator. This module NEVER sends a SET.
+    // Source/Trigger are passively reused from already-running Input GETs.
+    data class B4846CodecGetAllState(
+        val runId: Int = 0,
+        val running: Boolean = false,
+        val phase: String = "IDLE",
+        val completed: Int = 0,
+        val total: Int = 3,
+        val fieldStatus: Map<String, String> = emptyMap(),
+        val fieldValue: Map<String, String> = emptyMap()
+    )
+
+    private data class B4846CodecStep(
+        val key: String, val request: Int, val expected: Int, val local: Boolean
+    )
+    private val b4846CodecSteps = listOf(
+        B4846CodecStep("currentCodec", 0x0643, 0x0643, true),
+        B4846CodecStep("preroll", 0x0135, 0x0135, true),
+        B4846CodecStep("pulldown", 0x013C, 0x013C, true)
+    )
+    // B48.178: separate, bounded read-only remaining probes AFTER the original codec GET.
+    // Mac Record.TimeRemainingGet: empty 013B -> 813B, UInt32 seconds field 1.
+    // General.MediaInfoGet: empty 04B7 -> 84B4 (static constructor); single drive field 1.
+    // Do not reuse the existing codec SET serializer or change its response handling.
+    data class B48178Remaining(val runId: Int = -1, val phase: String = "IDLE",
+        val seconds: Long? = null, val freeRaw: Long? = null, val totalRaw: Long? = null)
+    private val _b48178Remaining = MutableStateFlow(B48178Remaining())
+    val b48178Remaining: StateFlow<B48178Remaining> = _b48178Remaining
+    private val _b48178Activation = MutableStateFlow<String?>(null)
+    val b48178Activation: StateFlow<String?> = _b48178Activation
+    fun b48178DismissActivation() { _b48178Activation.value = null }
+
+    private fun b48178RemainingIdle(): Boolean = pendingRemotePacket == null &&
+        packetLink18.bufferedPacketSize() == 0 && !remoteBootstrapActive &&
+        !inputCollectorRunning && !inputExtendedRunning && pendingInputSetter == null &&
+        _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available && packetLink18Primed
+
+    fun b48178ReadRemainingForCodecRun(run: Int): Boolean {
+        val get = _b4846CodecGetAll.value
+        if (run <= 0 || get.runId != run || get.running || get.completed != get.total ||
+            get.fieldStatus["currentCodec"] != "RX_APP_DECODED" ||
+            _b48178Remaining.value.runId == run || !b48178RemainingIdle() ||
+            _b48102PulldownModeList.value.status == "WAITING_RX" ||
+            _b48135FamilyRebootPending.value != null) return false
+        val previous = _b48178Remaining.value
+        _b48178Remaining.value = B48178Remaining(runId = run, phase = "TIME_WAIT", seconds = previous.seconds,
+            freeRaw = previous.freeRaw, totalRaw = previous.totalRaw)
+        if (!b48178QueueRemaining(run, 0x013B, 0x013B, "TIME_WAIT")) {
+            _b48178Remaining.value = B48178Remaining()
+            return false
+        }
+        return true
+    }
+
+    private fun b48178QueueRemaining(run: Int, command: Int, expected: Int, phase: String): Boolean {
+        val packet = PendingRemotePacket(
+            body = buildOfficialAtomMessageBodyWithProtoPayload(0, command, byteArrayOf()),
+            purpose = "b48178-remaining-get:$phase", label = "Codec remaining GET $phase",
+            commandId = command, packetId = 0, expectedResponseId = expected)
+        val queued = queueRemotePacket18_8(packet, local = true)
+        Log.i("B48178Remaining", "GET_QUEUE run=$run phase=$phase cmd=0x${command.toString(16)} expected=0x${expected.toString(16)} queued=$queued emptyBody=true")
+        if (queued) mainHandler.postDelayed({
+            val s = _b48178Remaining.value
+            if (s.runId == run && s.phase == phase) {
+                Log.w("B48178Remaining", "TIMEOUT run=$run phase=$phase noRetry=true")
+                if (phase == "TIME_WAIT") {
+                    _b48178Remaining.value = s.copy(phase = "DONE", seconds = null, freeRaw = null, totalRaw = null)
+                } else _b48178Remaining.value = s.copy(phase = "DONE", freeRaw = null, totalRaw = null)
+            }
+        }, 3500L)
+        return queued
+    }
+
+    private fun b48178ScheduleSpace(run: Int, attempt: Int) {
+        mainHandler.postDelayed({
+            val s = _b48178Remaining.value
+            if (s.runId != run || s.phase != "SPACE_IDLE") return@postDelayed
+            val get = _b4846CodecGetAll.value
+            if (get.runId != run || get.running || !_tcsRemoteState.value.available ||
+                _b48135FamilyRebootPending.value != null) {
+                _b48178Remaining.value = s.copy(phase = "DONE", freeRaw = null, totalRaw = null)
+                return@postDelayed
+            }
+            if (b48178RemainingIdle()) {
+                _b48178Remaining.value = s.copy(phase = "SPACE_WAIT")
+                if (b48178QueueRemaining(run, 0x04B7, 0x04B4, "SPACE_WAIT")) return@postDelayed
+                _b48178Remaining.value = s
+            }
+            if (attempt < 12) b48178ScheduleSpace(run, attempt + 1)
+            else _b48178Remaining.value = s.copy(phase = "DONE", freeRaw = null, totalRaw = null)
+        }, 250L)
+    }
+
+    // Parse only a complete, supported protobuf wire shape. Missing or duplicate
+    // values are not zero. UInt64 values beyond signed Long remain unreported.
+    private fun b48178Fields(data: ByteArray): List<Pair<Int, Any>>? {
+        val fields = mutableListOf<Pair<Int, Any>>()
+        var i = 0
+        while (i < data.size) {
+            val k = readProtoVarint(data, i) ?: return null
+            i = k.second
+            val n = (k.first ushr 3).toInt()
+            if (n <= 0) return null
+            when ((k.first and 7L).toInt()) {
+                0 -> {
+                    val v = readProtoVarint(data, i) ?: return null
+                    if (v.first < 0L) return null
+                    fields.add(n to v.first); i = v.second
+                }
+                2 -> {
+                    val v = readProtoVarint(data, i) ?: return null
+                    i = v.second
+                    if (v.first < 0L || v.first > (data.size - i).toLong()) return null
+                    val end = i + v.first.toInt()
+                    fields.add(n to data.copyOfRange(i, end)); i = end
+                }
+                else -> return null
+            }
+        }
+        return fields
+    }
+    private fun b48178SingleLong(fields: List<Pair<Int, Any>>, field: Int): Long? =
+        fields.filter { it.first == field }.singleOrNull()?.second as? Long
+
+    private fun b48178RemainingRx(messageType: Int, body: ByteArray, local: Boolean, packetId: Int) {
+        val s = _b48178Remaining.value
+        val get = _b4846CodecGetAll.value
+        if (!local || s.runId != get.runId || get.running || !_tcsRemoteState.value.available) return
+        if (s.phase == "TIME_WAIT" && messageType == 0x813B) {
+            val f = b48178Fields(body)
+            val seconds = f?.takeIf { it.size == 1 }?.let { b48178SingleLong(it, 1) }
+                ?.takeIf { it in 0L..4294967295L }
+            _b48178Remaining.value = s.copy(phase = "DONE", seconds = seconds, freeRaw = null, totalRaw = null)
+            Log.i("B48178Remaining", "TIME_RX run=${s.runId} packet=$packetId seconds=$seconds raw=${body.toHex()}")
+        } else if (s.phase == "SPACE_WAIT" && messageType == 0x84B4) {
+            val drives = b48178Fields(body)?.filter { it.first == 1 }
+            val drive = drives?.singleOrNull()?.second as? ByteArray
+            val f = drive?.let { b48178Fields(it) }
+            val total = f?.let { b48178SingleLong(it, 4) }
+            val free = f?.let { b48178SingleLong(it, 6) }
+            val valid = total != null && free != null && total > 0L && free in 0L..total
+            // Units have NOT been established by physical comparison. Show raw only.
+            _b48178Remaining.value = s.copy(phase = "DONE", freeRaw = if (valid) free else null,
+                totalRaw = if (valid) total else null)
+            Log.i("B48178Remaining", "MEDIA_RX run=${s.runId} packet=$packetId drives=${drives?.size} totalRaw=$total freeRaw=$free accepted=$valid units=UNVERIFIED raw=${body.toHex()}")
+        }
+    }
+
+    private val _b4846CodecGetAll = MutableStateFlow(B4846CodecGetAllState())
+    val b4846CodecGetAll: StateFlow<B4846CodecGetAllState> = _b4846CodecGetAll
+
+    // B48.102: independent READ-ONLY PulldownModeListGet from official Mac.
+    // macOS binary constructs opcode 0x013E, Mac RX 0x813E contains a packed
+    // protobuf field 1 (0A LEN <mode IDs>). It is a capability list, NEVER
+    // permission to transmit RecordAndPulldownFormatSet 0x013D.
+    data class B48102PulldownModeListState(
+        val status: String = "NOT_STARTED",
+        val sourceGetRunId: Int = -1,
+        val codecRaw: Int = -1,
+        val bitDepthRaw: Int = -1,
+        val rawBodyHex: String = "",
+        val options: List<Int> = emptyList()
+    )
+    private val _b48102PulldownModeList = MutableStateFlow(B48102PulldownModeListState())
+    val b48102PulldownModeList: StateFlow<B48102PulldownModeListState> = _b48102PulldownModeList
+    private var b48102LatestCodecRaw: Int? = null
+    private var b48102LatestCodecBitDepthRaw: Int? = null
+    private var b48102LatestCodecRunId = -1
+    private var b48102LastRequestedCodecGetRun = -1
+
+    // An operator tap can enqueue ONE empty-body GET after a fresh, completed
+    // three-step Codec GET. Changing codec/profile invalidates the old profile
+    // sample: Android must run fresh 0x8643+0x8135+0x813C before another list GET.
+    @SuppressLint("MissingPermission")
+    fun b48102ReadPulldownModesOncePerCodecGet(): Boolean {
+        val get = _b4846CodecGetAll.value
+        val fmt = _b4871FormatRx.value
+        val ready = get.runId > 0 && !get.running && get.completed == get.total &&
+            get.fieldStatus["currentCodec"] == "RX_APP_DECODED" &&
+            get.fieldStatus["pulldown"] == "RX_APP_RAW_ENUM" &&
+            fmt.runId == get.runId && b48102LatestCodecRunId == get.runId &&
+            b48102LatestCodecRaw != null && b48102LatestCodecBitDepthRaw != null &&
+            b48102LastRequestedCodecGetRun != get.runId &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
+            packetLink18Primed && !inputCollectorRunning && !inputExtendedRunning &&
+            !remoteBootstrapActive && pendingRemotePacket == null &&
+            pendingInputSetter == null && !operationInFlight && pendingOps.isEmpty() &&
+            _b48102PulldownModeList.value.status != "WAITING_RX"
+        if (!ready) {
+            appendEvent("B48102 PULLDOWN_LIST_NO_TX reason=fresh_full_GET_and_idle_required " +
+                "run=${get.runId} completed=${get.completed}/${get.total} " +
+                "fmtRun=${fmt.runId} codecRun=$b48102LatestCodecRunId " +
+                "lastRequested=$b48102LastRequestedCodecGetRun")
+            return false
+        }
+        val rxRun = get.runId
+        val before = B48102PulldownModeListState(
+            status = "WAITING_RX", sourceGetRunId = rxRun,
+            codecRaw = b48102LatestCodecRaw!!,
+            bitDepthRaw = b48102LatestCodecBitDepthRaw!!
+        )
+        _b48102PulldownModeList.value = before
+        b48102LastRequestedCodecGetRun = rxRun
+        val packet = PendingRemotePacket(
+            body = buildOfficialAtomMessageBodyWithProtoPayload(0, 0x013E, byteArrayOf()),
+            purpose = "b48102-pulldown-mode-list-get",
+            label = "Supported Pulldown Modes GET", commandId = 0x013E,
+            packetId = 0, expectedResponseId = 0x013E
+        )
+        val queued = queueRemotePacket18_8(packet, local = true)
+        appendEvent("B48102 PULLDOWN_LIST_GET_QUEUE queued=$queued request=0x013E " +
+            "expectedRX=0x813E local=true emptyBody=true codecRaw=${before.codecRaw} " +
+            "bitDepth=${before.bitDepthRaw} sourceRun=$rxRun NO_SET=true")
+        if (!queued) {
+            _b48102PulldownModeList.value = before.copy(status = "NO_TX_QUEUE_REJECTED")
+            return false
+        }
+        mainHandler.postDelayed({
+            val current = _b48102PulldownModeList.value
+            if (current.status == "WAITING_RX" && current.sourceGetRunId == rxRun) {
+                _b48102PulldownModeList.value = current.copy(status = "TIMEOUT_NO_APP_RX")
+                appendEvent("B48102 PULLDOWN_LIST_TIMEOUT run=$rxRun NO_SET=true")
+            }
+        }, 2500L)
+        return true
+    }
+
+    private fun b48102CapturePulldownListRx(
+        messageType: Int, body: ByteArray, local: Boolean, packetId: Int
+    ) {
+        val pending = _b48102PulldownModeList.value
+        if (pending.status != "WAITING_RX" || !local ||
+            (messageType and 0x7FFF) != 0x013E) return
+        // Observed Mac proto: 0A 03 00 01 02 or 0A 02 00 01.
+        // Require exactly one packed field-1 byte sequence; do NOT interpret
+        // a status-shaped reply or arbitrary bytes as available controls.
+        val bytes = body.map { it.toInt() and 0xFF }
+        val correctShape = bytes.size in 3..34 && bytes[0] == 0x0A &&
+            bytes[1] == bytes.size - 2 &&
+            bytes.drop(2).all { it <= 0x7F } &&
+            bytes.drop(2).distinct().size == bytes.size - 2
+        if (!correctShape) {
+            _b48102PulldownModeList.value = pending.copy(
+                status = "RX_APP_INVALID", rawBodyHex = body.toHex())
+            appendEvent("B48102 PULLDOWN_LIST_INVALID packetId=$packetId raw=${body.toHex()}")
+            return
+        }
+        val ids = bytes.drop(2)
+        _b48102PulldownModeList.value = pending.copy(
+            status = "RX_APP_DECODED", rawBodyHex = body.toHex(), options = ids)
+        appendEvent("B48102 PULLDOWN_LIST_RX sourceGetRun=${pending.sourceGetRunId} " +
+            "codecRaw=${pending.codecRaw} depthRaw=${pending.bitDepthRaw} " +
+            "modeIDs=${ids.joinToString(",")} response=0x813E " +
+            "packetId=$packetId raw=${body.toHex()} NOT_A_SET=true")
+    }
+
+    // B48.71: typed evidence for the full 0x813C GET. This is NOT a SET ACK.
+    data class B4871FormatRx(
+        val runId: Int = -1,
+        val width: Int = -1,
+        val height: Int = -1,
+        val rateCode: Int = -1,
+        val linkedPulldownId: Int = -1,
+        val receivedHex: String = ""
+    )
+    private val _b4871FormatRx = MutableStateFlow(B4871FormatRx())
+    val b4871FormatRx: StateFlow<B4871FormatRx> = _b4871FormatRx
+    // One actual Record Format command per Android process. Never auto-retry.
+    private var b4871FormatSetAttempted = false
+    // B48.127: a linked FORMAT SET is rearmed only AFTER a newer complete
+    // recorder GET matches the previous intended full tuple. A busy NO_TX
+    // request never consumes a physical SET slot.
+    private var b48127FormatLastTarget: String? = null
+    private var b48127FormatLastGetRun: Int = -1
+
+    // B48.133: preserve the independent nested FORMAT and outer PULLDOWN.
+    // Official Mac 27 Nov provided EXACT full 0x813C/0x813D bodies below.
+    // These are proven recorder readback/echo tuples, NOT proven outgoing
+    // 0x013D TX. Every selectable target remains a supervised pilot with
+    // fresh GET, advertised mode and post-SET readback mandatory.
+    private fun b48100FormatTargetProto(target: String): ByteArray? {
+        val hex = when (target) {
+            "1080i59.94", "1080i59.94|None" -> "0A0A08800F10B808181D20011000"
+            "1080i59.94|2:2" -> "0A0A08800F10B808181D20011001"
+            "HDp29.97", "HDp29.97|2:2" -> "0A0A08800F10B808181D20001001"
+            "HDp23.98|2:3" -> "0A0A08800F10B808181720001002"
+            else -> return null
+        }
+        return hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    }
+    private fun b48100FormatObserved(raw: String): String? = when(raw.replace(" ", "").uppercase()) {
+        "0A0A08800F10B808181D20011000" -> "1080i59.94|None"
+        "0A0A08800F10B808181D20011001" -> "1080i59.94|2:2"
+        "0A0A08800F10B808181D20001001" -> "HDp29.97|2:2"
+        "0A0A08800F10B808181720001002" -> "HDp23.98|2:3"
+        "0A0A08800F10B808183B20001000" -> "HDp59.94|None"
+        else -> null
+    }
+
+
+
+    // B48.177: Mac pulldownChanged: -> 0x013D RecordPulldownModeMsg.
+    // SET has ONLY field 1 (mode enum). 0x813C GET is a DIFFERENT combined message.
+    // Static serializer verified; actual recorder acceptance remains a supervised pilot.
+    // Unlike the legacy format test, no process-global one-shot lock.
+    data class B48139PulldownState(
+        val phase: String = "IDLE",
+        val seq: Int = 0,
+        val sourceGetRun: Int = -1,
+        val requestedMode: Int = -1,
+        val observedMode: Int = -1,
+        val payloadHex: String = "",
+        val details: String = ""
+    )
+    private val _b48139PulldownState = MutableStateFlow(B48139PulldownState())
+    val b48139PulldownState: StateFlow<B48139PulldownState> = _b48139PulldownState
+    private var b48139PulldownSeq = 0
+
+    @SuppressLint("MissingPermission")
+    fun b48139RequestPulldownOnly(mode: Int): Boolean {
+        val get = _b4846CodecGetAll.value
+        val rx = _b4871FormatRx.value
+        val modes = _b48102PulldownModeList.value
+        val running = _b48139PulldownState.value.phase in
+            setOf("WAIT_IDLE", "TX_QUEUED")
+        val raw = rx.receivedHex.replace(" ", "").uppercase()
+        // Keep the proven paired GET shape as the admission baseline only.
+        // It must NEVER be copied to the mode-only SET.
+        val bytes = try { raw.chunked(2).map { it.toInt(16).toByte() }.toByteArray() }
+            catch (_: Exception) { byteArrayOf() }
+        val exactShape = bytes.size == 14 &&
+            (bytes[0].toInt() and 0xFF) == 0x0A &&
+            (bytes[1].toInt() and 0xFF) == 0x0A &&
+            (bytes[12].toInt() and 0xFF) == 0x10 &&
+            (bytes[13].toInt() and 0xFF) in 0..2
+        val valid = !running && mode in 0..2 && rx.linkedPulldownId != mode &&
+            get.runId > 0 && !get.running && get.completed == get.total &&
+            get.fieldStatus["pulldown"] == "RX_APP_RAW_ENUM" &&
+            rx.runId == get.runId && rx.width == 1920 && rx.height == 1080 &&
+            modes.status == "RX_APP_DECODED" && modes.sourceGetRunId == get.runId &&
+            mode in modes.options && exactShape &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available
+        if (!valid) {
+            appendEvent("B48139 PULLDOWN_NO_TX mode=$mode raw=$raw getRun=${get.runId} " +
+                "fmtRun=${rx.runId} modesRun=${modes.sourceGetRunId} " +
+                "options=${modes.options} running=$running exactShape=$exactShape")
+            return false
+        }
+        // Official Swift RecordPulldownModeMsg traversal writes enum field 1.
+        // Explicit zero encodes None; do not omit the field or attach the format.
+        val modeProto = byteArrayOf(0x08, mode.toByte())
+        val seq = ++b48139PulldownSeq
+        val targetHex = modeProto.toHex().uppercase()
+        val sourceRun = get.runId
+        _b48139PulldownState.value = B48139PulldownState(
+            phase = "WAIT_IDLE", seq = seq, sourceGetRun = sourceRun,
+            requestedMode = mode, observedMode = rx.linkedPulldownId,
+            payloadHex = targetHex, details = "Waiting for PacketLink idle"
+        )
+        android.util.Log.i("B48139Pulldown", "MANUAL_SELECTED seq=$seq " +
+            "fromMode=${rx.linkedPulldownId} toMode=$mode run=$sourceRun " +
+            "before=$raw target=$targetHex macModeOnlyStatic=true hardwareUnverified=true")
+        b48139WaitForIdle(seq, mode, modeProto, sourceRun, 0)
+        return true
+    }
+
+    private fun b48139WaitForIdle(seq: Int, mode: Int, bytes: ByteArray,
+                                 sourceRun: Int, pass: Int) {
+        mainHandler.postDelayed({
+            val state = _b48139PulldownState.value
+            if (state.seq != seq || state.phase != "WAIT_IDLE") return@postDelayed
+            val get = _b4846CodecGetAll.value
+            val rx = _b4871FormatRx.value
+            val modes = _b48102PulldownModeList.value
+            val connected = _tcsPairingState.value.acceptWritten &&
+                _tcsRemoteState.value.available
+            val sameProof = get.runId == sourceRun && rx.runId == sourceRun &&
+                modes.sourceGetRunId == sourceRun && mode in modes.options
+            if (!connected || !sameProof) {
+                _b48139PulldownState.value = state.copy(
+                    phase = "NO_TX", details = "Disconnected or fresh GET changed")
+                return@postDelayed
+            }
+            val idle = !get.running && (packetLink18Primed || packetLink18.peerCredit()) &&
+                !remoteBootstrapActive && pendingRemotePacket == null &&
+                pendingInputSetter == null && !operationInFlight && pendingOps.isEmpty()
+            if (idle) {
+                val purpose = "b48139-pulldown:$seq:$mode"
+                val queued = enqueueOfficialRemoteCommandProtoPayload(
+                    commandId = 0x013D, proto = bytes, purpose = purpose,
+                    label = "B48.177 Pulldown only (Mac RecordPulldownModeMsg)", local = true
+                )
+                if (queued) {
+                    _b48139PulldownState.value = state.copy(
+                        phase = "TX_QUEUED", details = "Await fresh 0x813C readback")
+                    android.util.Log.i("B48139Pulldown", "SET_QUEUED seq=$seq " +
+                        "cmd=0x013D payload=${bytes.toHex()} mode=$mode " +
+                        "modeOnlyField1=true macStaticProof=true")
+                    b48176SchedulePulldownRead(seq, sourceRun, 0)
+                    mainHandler.postDelayed({
+                        val latest = _b48139PulldownState.value
+                        if (latest.seq == seq && latest.phase == "TX_QUEUED") {
+                            _b48139PulldownState.value = latest.copy(phase = "GET_TIMEOUT", details = "Fresh paired readback missing; refresh CODEC before another tap")
+                            Log.w("B48139Pulldown", "GET_TIMEOUT seq=$seq noSetRetry=true")
+                        }
+                    }, 45000L)
+                } else {
+                    if (pendingRemotePacket?.purpose == purpose) {
+                        pendingRemotePacket = null
+                        pendingRemoteFrameWritten = false
+                    }
+                    _b48139PulldownState.value = state.copy(
+                        phase = "NO_TX", details = "Transport queue rejected")
+                }
+            } else if (pass >= 100) {
+                _b48139PulldownState.value = state.copy(
+                    phase = "NO_TX", details = "PacketLink did not become idle")
+                android.util.Log.w("B48139Pulldown", "NO_TX_IDLE_TIMEOUT seq=$seq")
+            } else {
+                b48139WaitForIdle(seq, mode, bytes, sourceRun, pass + 1)
+            }
+        }, if (pass == 0) 80L else 100L)
+    }
+
+    // Only retry admission of a read-only GET. Never repeat the 0x013D write.
+    private fun b48176SchedulePulldownRead(seq: Int, sourceRun: Int, pass: Int) {
+        mainHandler.postDelayed({
+            val p = _b48139PulldownState.value
+            if (p.seq != seq || p.phase != "TX_QUEUED") return@postDelayed
+            if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available) return@postDelayed
+            val get = _b4846CodecGetAll.value
+            // A newer GET already running may satisfy verification; do not compete.
+            if (get.runId > sourceRun && get.running) return@postDelayed
+            if (get.runId > sourceRun && !get.running && _b4871FormatRx.value.runId == get.runId) {
+                b48139FinishPulldownGet()
+                return@postDelayed
+            }
+            if (pendingRemotePacket == null && !operationInFlight && pendingOps.isEmpty() &&
+                !remoteBootstrapActive && !inputCollectorRunning && !inputExtendedRunning &&
+                pendingInputSetter == null && !get.running && b4846StartCodecGetAll()) {
+                Log.i("B48139Pulldown", "POST_GET_ADMITTED seq=$seq noSetRetry=true")
+                return@postDelayed
+            }
+            if (pass < 80) b48176SchedulePulldownRead(seq, sourceRun, pass + 1)
+            else Log.w("B48139Pulldown", "POST_GET_NO_ADMISSION seq=$seq noSetRetry=true")
+        }, if (pass == 0) 600L else 200L)
+    }
+
+    private fun b48139FinishPulldownGet() {
+        val state = _b48139PulldownState.value
+        if (state.phase != "TX_QUEUED") return
+        val get = _b4846CodecGetAll.value
+        val rx = _b4871FormatRx.value
+        if (get.running || get.runId <= state.sourceGetRun ||
+            rx.runId != get.runId || get.completed != get.total ||
+            get.fieldStatus["pulldown"] != "RX_APP_RAW_ENUM") return
+        val actual = rx.linkedPulldownId
+        val matched = actual == state.requestedMode
+        _b48139PulldownState.value = state.copy(
+            phase = if (matched) "GET_MATCH" else "GET_MISMATCH",
+            observedMode = actual,
+            details = if (matched) "Fresh 0x813C mode matches; verify recorder screen"
+                else "Fresh 0x813C unchanged/different; SET not verified"
+        )
+        android.util.Log.i("B48139Pulldown", "POST_GET seq=${state.seq} " +
+            "requested=${state.requestedMode} actual=$actual matched=$matched " +
+            "raw=${rx.receivedHex} nextManualTapAllowed=true")
+    }
+
+    /** Mirror the WHOLE validated GET protobuf message for an explicit pilot.
+     * 0x013D is the official Mac RecordAndPulldownFormatSet message ID, but
+     * actual Shogun SET acceptance is UNKNOWN until fresh GET + physical proof.
+     * Importantly, never send rate code without its linked Pulldown mode.
+     */
+    @SuppressLint("MissingPermission")
+    fun b4871SetRecordAndPulldownFormat(target: String): Boolean {
+        val proto = b48100FormatTargetProto(target) ?: return false
+        val proof = _b4871FormatRx.value
+        val state = _b4846CodecGetAll.value
+        val before = b48100FormatObserved(proof.receivedHex)
+        val proved = proof.runId == state.runId && state.runId > 0 &&
+            proof.width == 1920 && proof.height == 1080 &&
+            before != null && !state.running
+        // The original setter waited for an entire unrelated InputExtended
+        // GET to finish. B48.126 evidence shows that background poll can stay
+        // running with a Gamut Options packet and starve FORMAT indefinitely.
+        // Follow the working codec SET's one-packet Buffer admission: no
+        // existing remote packet and a READY/peer-credit PacketLink. The normal
+        // GATT queue serializes ATT writes. Do not interrupt another command.
+        if (b4871FormatSetAttempted || !proved || before == target ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            (!packetLink18Primed && !packetLink18.peerCredit()) ||
+            remoteBootstrapActive || pendingRemotePacket != null ||
+            pendingInputSetter != null) {
+            appendEvent("B48100 FORMAT_NO_TX oneShot=$b4871FormatSetAttempted " +
+                "proof=$proved before=$before target=$target running=${state.running}")
+            return false
+        }
+        appendEvent("B48100 FORMAT_ONE_ATTEMPT cmd=0x013D before=$before " +
+            "target=$target proto=${proto.toHex()} EXACT_NESTED_TUPLE=true " +
+            "MAC_TX_NOT_CAPTURED=true NO_AUTO_SET_RETRY=true")
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x013D, proto = proto,
+            purpose = "b48100-two-state-record-format:$target",
+            label = "Record Format $target (linked Pulldown, pilot)", local = true
+        )
+        if (queued) {
+            b4871FormatSetAttempted = true
+            b48127FormatLastTarget = target
+            b48127FormatLastGetRun = state.runId
+            appendEvent("B48127 FORMAT_BUFFER_QUEUED target=$target getRun=${state.runId} " +
+                "onlyManualSet=true postGetMandatory=true")
+            b4871ScheduleFormatGetAfterSet(attempt = 0)
+        } else {
+            // enqueueOfficialRemoteCommandProtoPayload sets pendingRemotePacket
+            // before testing the PacketLink buffer. Clear ONLY this rejected
+            // format packet, never a concurrent non-CODEC packet.
+            if (pendingRemotePacket?.purpose == "b48100-two-state-record-format:$target") {
+                pendingRemotePacket = null
+                pendingRemoteFrameWritten = false
+            }
+            appendEvent("B48127 FORMAT_NO_TX_BUFFER_REJECTED slotNotConsumed=true")
+        }
+        return queued
+    }
+
+    private fun b4871ScheduleFormatGetAfterSet(attempt: Int) {
+        mainHandler.postDelayed({
+            // No retry of the SET. Only a bounded, SINGLE post-SET GET ALL.
+            if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available) {
+                appendEvent("B4871 FORMAT_POST_GET CANCELLED linkLost")
+                return@postDelayed
+            }
+            if (pendingRemotePacket != null || operationInFlight ||
+                pendingOps.isNotEmpty() || remoteBootstrapActive ||
+                _b4846CodecGetAll.value.running) {
+                if (attempt < 80) b4871ScheduleFormatGetAfterSet(attempt + 1)
+                else appendEvent("B4871 FORMAT_POST_GET NO_ADMISSION manualCODECrefreshRequired")
+                return@postDelayed
+            }
+            val accepted = b4846StartCodecGetAll()
+            appendEvent("B4871 FORMAT_POST_GET launched=$accepted noSetRetry=true")
+        }, if (attempt == 0) 600L else 160L)
+    }
+
+    /** B48.73: explicit one-shot 0x013D admission, not a blind SET retry.
+     * Prior 23 Nov source showed fresh complete 0x813C, but input/transport
+     * queues caused NO_TX. We wait for existing queues to become idle,
+     * preserving every original b4871SetRecordAndPulldownFormat safety gate.
+     * This method is a REQUEST, not proof of transmission or device success.
+     */
+    data class B4873FormatAdmission(
+        val phase: String = "IDLE",
+        val target: String = "",
+        val reason: String = "",
+        val originalGetRun: Int = -1
+    )
+    private val _b4873FormatAdmission = MutableStateFlow(B4873FormatAdmission())
+    val b4873FormatAdmission: StateFlow<B4873FormatAdmission> = _b4873FormatAdmission
+    private var b4873FormatAdmissionClaimed = false
+
+    private fun b48127ReleaseFormatAdmissionNoTx(target: String, reason: String) {
+        b4873FormatAdmissionClaimed = false
+        appendEvent("B48127 FORMAT_ADMISSION_RELEASE_NO_TX target=$target reason=$reason " +
+            "noWireSent=true newManualTapRequired=true")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b4873RequestFormatSet(target: String): Boolean {
+        val desired = b48100FormatTargetProto(target) ?: return false
+        val rx = _b4871FormatRx.value
+        val state = _b4846CodecGetAll.value
+        val before = b48100FormatObserved(rx.receivedHex)
+        val proofValid = rx.runId > 0 && rx.runId == state.runId &&
+            rx.width == 1920 && rx.height == 1080 && before != null
+        // B48.128: the old code permanently locked every future manual Format
+        // tap after a real 0x013D TX when the recorder replied 0xFFFF or GET
+        // remained unchanged. A *new completed* 0x813C GET is the boundary:
+        // report MATCH/MISMATCH, release one-shot gate, never auto-retry the SET.
+        if (b4871FormatSetAttempted && b48127FormatLastTarget != null &&
+            state.runId > b48127FormatLastGetRun && !state.running &&
+            state.completed == state.total &&
+            state.fieldStatus["pulldown"] == "RX_APP_RAW_ENUM" &&
+            rx.runId == state.runId && before != null) {
+            val applied = before == b48127FormatLastTarget
+            appendEvent("B48128 FORMAT_POST_GET_VERDICT " +
+                "requested=$b48127FormatLastTarget observed=$before " +
+                "match=$applied getRun=${state.runId} nextManualTapAllowed=true " +
+                "noAutomaticRetry=true")
+            android.util.Log.i("B48128FormatVerdict", "POST_GET target=$b48127FormatLastTarget " +
+                "observed=$before match=$applied")
+            b4871FormatSetAttempted = false
+            b4873FormatAdmissionClaimed = false
+            b48127FormatLastTarget = null
+        }
+        if (b4873FormatAdmissionClaimed || b4871FormatSetAttempted || !proofValid ||
+            desired.toHex().uppercase() == rx.receivedHex.replace(" ", "").uppercase() ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available) {
+            appendEvent("B48100 FORMAT_REQUEST_NO_TX oneShot=$b4873FormatAdmissionClaimed " +
+                "proof=$proofValid before=$before target=$target")
+            return false
+        }
+        b4873FormatAdmissionClaimed = true
+        _b4873FormatAdmission.value = B4873FormatAdmission(
+            "WAIT_IDLE", target, "Waiting for safe transport idle; NO_TX yet", rx.runId)
+        appendEvent("B48124 FORMAT_LINKED_TRIAL_APPROVED target=$target from=$before " +
+            "run=${rx.runId} cmd=0x013D oneSetOnly=true noAutoRetry=true " +
+            "modeAndFormatMustMatchFresh813C=true")
+        b4873WaitFormatIdle(target, rx.runId, 0)
+        return true
+    }
+
+    private fun b4873WaitFormatIdle(target: String, proofRun: Int, pass: Int) {
+        mainHandler.postDelayed({
+            val state = _b4846CodecGetAll.value
+            val rx = _b4871FormatRx.value
+            val sameProof = state.runId == proofRun && rx.runId == proofRun &&
+                rx.width == 1920 && rx.height == 1080 && rx.receivedHex.isNotBlank()
+            val connected = _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available
+            val blockers = buildList {
+                if (!connected) add("disconnected")
+                if (!sameProof) add("new_or_missing_GET_run")
+                if (!packetLink18Primed && !packetLink18.peerCredit()) add("packetlink_no_credit")
+                if (state.running) add("codec_get_running")
+                if (remoteBootstrapActive) add("bootstrap_active")
+                if (pendingRemotePacket != null) add("remote_packet_in_flight")
+                if (pendingInputSetter != null) add("input_setter_in_flight")
+                // InputExtended and GATT ATT queues are not global format holds:
+                // the PacketLink buffer serializes the physical ATT send.
+                // Never replace an in-flight pendingRemotePacket.
+            }
+            if (!connected || !sameProof) {
+                val reason = blockers.joinToString(",")
+                _b4873FormatAdmission.value = B4873FormatAdmission("NO_TX_CANCELLED",target,reason,proofRun)
+                b48127ReleaseFormatAdmissionNoTx(target,reason)
+                appendEvent("B4873 FORMAT_NO_TX_CANCELLED reason=$reason")
+                return@postDelayed
+            }
+            if (blockers.isEmpty()) {
+                // Calls the existing b4871 setter exactly ONCE, with all its
+                // original rechecks and complete protobuf. No second attempt.
+                val queued = b4871SetRecordAndPulldownFormat(target)
+                val phase = if (queued) "TX_QUEUED" else "NO_TX_REJECTED"
+                _b4873FormatAdmission.value = B4873FormatAdmission(
+                    phase,target,if (queued) "0x013D queued; await typed 0x813C and physical check"
+                        else "Existing setter refused at final admission; NO_TX",proofRun)
+                if (!queued) b48127ReleaseFormatAdmissionNoTx(target,"FINAL_SENDER_REFUSED")
+                appendEvent("B4873 FORMAT_ADMISSION_RESULT phase=$phase target=$target proofRun=$proofRun")
+            } else if (pass >= 200) {
+                // B48.74: allow the existing InputExtended 17-field GET to finish.
+                // No SET is sent while GATT/PacketLink still owns the transport.
+                val reason = blockers.joinToString(",")
+                _b4873FormatAdmission.value = B4873FormatAdmission("NO_TX_BUSY_TIMEOUT",target,reason,proofRun)
+                b48127ReleaseFormatAdmissionNoTx(target,reason)
+                appendEvent("B4873 FORMAT_NO_TX_BUSY_TIMEOUT gates=$reason, noSETretry")
+            } else {
+                if (pass % 10 == 0) appendEvent("B4873 FORMAT_WAIT_IDLE pass=$pass blockers=${blockers.joinToString(",")}")
+                b4873WaitFormatIdle(target,proofRun,pass+1)
+            }
+        }, if (pass == 0) 100L else 60L)
+    }
+
+    private var b4846CodecStepIndex = 0
+    private var b4846CodecTimer: Runnable? = null
+    private var b4846AdmissionStep = -1
+    private var b4846AdmissionStartedMs = 0L
+    private var b4846AdmissionPolls = 0
+    private val b4846AdmissionBudgetMs = 6000L
+    private var b4847SessionKey: String? = null
+    // One bounded late-MTU recovery if the initial queued exchange missed the
+    // prefetch admission window. No retry of a sent codec GET or SET command.
+    private var b4850LateMtuRecoverUsed = false
+
+    /** Only resets the codec screen cache. It never disconnects or changes GATT/PacketLink. */
+    fun b4847ClearSession() {
+        if (b4847SessionKey == null && _b4846CodecGetAll.value.phase == "IDLE") return
+        b4847SessionKey = null
+        _b48178Remaining.value = B48178Remaining()
+        _b48178Activation.value = null
+        _b48139PulldownState.value = B48139PulldownState() // session-bound readback only
+        _b4871FormatRx.value = B4871FormatRx() // never reuse a previous recorder session proof
+        _b48102PulldownModeList.value = B48102PulldownModeListState()
+        b48102LatestCodecRaw = null
+        b48102LatestCodecBitDepthRaw = null
+        b48102LatestCodecRunId = -1
+        b48102LastRequestedCodecGetRun = -1
+        b4846CodecTimer?.let { mainHandler.removeCallbacks(it) }
+        b4846CodecTimer = null
+        b4846CodecStepIndex = 0
+        b4846AdmissionStep = -1
+        b4846AdmissionPolls = 0
+        _b4846CodecGetAll.value = B4846CodecGetAllState(runId = _b4846CodecGetAll.value.runId + 1)
+        b4850LateMtuRecoverUsed = false
+        appendEvent("B4847 CODEC CACHE RESET session-ended; no BLE action")
+    }
+
+    /** Once per connected recorder session, asynchronously prefetch before opening CODEC. */
+    @SuppressLint("MissingPermission")
+    fun b4847PrefetchForSession(sessionKey: String): Boolean {
+        if (sessionKey.isBlank()) return false
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available || !packetLink18Primed) return false
+        if (b4847SessionKey == sessionKey) return true
+        if (_b4846CodecGetAll.value.running) {
+            b4847SessionKey = sessionKey
+            return true
+        }
+        // B4850: A 0x8643 RecordPage contains 60 payload bytes, so the default
+        // ATT MTU 23 truncates its 65-byte AtomMessage. Reuse Output R21's
+        // existing ATT-only MTU negotiation; never send a codec GET at MTU 23.
+        if (outputR21MtuBytes < 67) {
+            val prepared = requestR21OutputPageMtu()
+            appendEvent("B4850 CODEC_MTU_PREFLIGHT negotiated=$outputR21MtuBytes required=67 queued=$prepared")
+            if (!prepared) return false
+        }
+        if (!b4846StartCodecGetAll()) return false
+        b4847SessionKey = sessionKey
+        appendEvent("B4847 AUTO_PREFETCH admitted once-per-session while CODEC tab need not be visible")
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b4846StartCodecGetAll(): Boolean {
+        if (_b4846CodecGetAll.value.running) {
+            appendEvent("B4847 GET_ALL existing-run-active")
+            return false
+        }
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available || !packetLink18Primed) {
+            appendEvent("B4847 GET_ALL BLOCKED recorder-not-linked")
+            return false
+        }
+        // Manual GET ALL must obey the same MTU gate as automatic prefetch.
+        if (outputR21MtuBytes < 67) {
+            val prepared = requestR21OutputPageMtu()
+            appendEvent("B4850 CODEC_MANUAL_MTU_PREFLIGHT negotiated=$outputR21MtuBytes required=67 queued=$prepared")
+            if (!prepared) return false
+        }
+        b4846CodecTimer?.let { mainHandler.removeCallbacks(it) }
+        b4846CodecTimer = null
+        b4846CodecStepIndex = 0
+        b4846AdmissionStep = -1
+        b4846AdmissionStartedMs = 0L
+        b4846AdmissionPolls = 0
+        val last = _b4846CodecGetAll.value
+        // B4849: Refresh the same trusted recorder session without erasing
+        // application-RX verified values. Never reinterpret a timeout as a success.
+        // b4847ClearSession() resets this cache on disconnect/session end.
+        val inheritedValues = last.fieldValue.toMap()
+        val inheritedStatus = last.fieldStatus.filter { (_, status) ->
+            status == "RX_APP_DECODED" || status == "RX_APP_RAW_ENUM" ||
+                status == "RX_APP_RAW_FORMAT" || status == "OBSERVED_SHARED_INPUT_RX"
+        }
+        _b4846CodecGetAll.value = B4846CodecGetAllState(
+            runId = last.runId + 1, running = true, phase = "STARTED", total = b4846CodecSteps.size,
+            fieldStatus = mapOf(
+                "profileList" to "SKIPPED_UNVERIFIED_WIRE_MAPPING",
+                "pixelFormat" to "SKIPPED_UNVERIFIED_WIRE_MAPPING",
+                "recordFormat" to (last.fieldStatus["recordFormat"] ?: "AWAITING_FORMAT_RX"),
+                "timeRemaining" to "NOT_WIRED",
+                "source" to "AWAITING_SHARED_INPUT_RX",
+                "trigger" to "AWAITING_SHARED_INPUT_RX"
+            ) + inheritedStatus,
+            fieldValue = inheritedValues
+        )
+        appendEvent("B4847 GET_ALL START steps=3 sourceTrigger=SHARED_INPUT admissionMs=$b4846AdmissionBudgetMs SET_LOCKED=1")
+        mainHandler.post { b4846DispatchCodecGet() }
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun b4846DispatchCodecGet() {
+        if (!_b4846CodecGetAll.value.running) return
+        if (b4846CodecStepIndex >= b4846CodecSteps.size) {
+            _b4846CodecGetAll.value = _b4846CodecGetAll.value.copy(running = false, phase = "COMPLETE")
+            b48139FinishPulldownGet()
+            appendEvent("B4847 GET_ALL COMPLETE statuses=${_b4846CodecGetAll.value.fieldStatus}")
+            return
+        }
+        val step = b4846CodecSteps[b4846CodecStepIndex]
+        if (!_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available || !packetLink18Primed) {
+            _b4846CodecGetAll.value = _b4846CodecGetAll.value.copy(
+                running = false, phase = "STOPPED_LINK_LOST",
+                fieldStatus = _b4846CodecGetAll.value.fieldStatus + (step.key to "BLOCKED_LINK_LOST")
+            )
+            appendEvent("B4847 GET_ALL STOP link-lost step=${step.key}")
+            return
+        }
+        if (b4846AdmissionStep != b4846CodecStepIndex) {
+            b4846AdmissionStep = b4846CodecStepIndex
+            b4846AdmissionStartedMs = System.nanoTime() / 1000000L
+            b4846AdmissionPolls = 0
+        }
+        val busy = mutableListOf<String>()
+        // B4850: TX of currentCodec is forbidden until an actual successful
+        // onMtuChanged callback proves a large enough ATT response can fit.
+        if (step.key == "currentCodec" && outputR21MtuBytes < 67) {
+            busy.add("mtuNotReady=${outputR21MtuBytes}")
+        }
+        if (remoteBootstrapActive) busy.add("bootstrap")
+        if (pendingRemotePacket != null) busy.add("pendingPacket")
+        if (operationInFlight) busy.add("attInFlight")
+        if (pendingOps.isNotEmpty()) busy.add("attQueue=${pendingOps.size}")
+        if (busy.isNotEmpty()) {
+            b4846AdmissionPolls++
+            val elapsed = (System.nanoTime() / 1000000L) - b4846AdmissionStartedMs
+            // MTU negotiation is a serialized ATT operation; allow the queued
+            // exchange to complete without extending GET admission indefinitely.
+            val budget = if (step.key == "currentCodec" && outputR21MtuBytes < 67) 12000L else b4846AdmissionBudgetMs
+            if (elapsed >= budget) {
+                val mtuBlocked = step.key == "currentCodec" && outputR21MtuBytes < 67
+                _b4846CodecGetAll.value = _b4846CodecGetAll.value.copy(
+                    running = false, phase = if (mtuBlocked) "MTU_NOT_READY" else "WAIT_IDLE_TIMEOUT",
+                    completed = b4846CodecStepIndex,
+                    fieldStatus = _b4846CodecGetAll.value.fieldStatus +
+                        (step.key to if (mtuBlocked) "NO_TX_MTU_NOT_READY" else "NO_TX_IDLE_TIMEOUT")
+                )
+                appendEvent("B4850 GET_ALL ADMISSION_TIMEOUT key=${step.key} waitedMs=$elapsed blockers=${busy.joinToString(",")} noTx=1")
+                return
+            }
+            val mtuBlocked = step.key == "currentCodec" && outputR21MtuBytes < 67
+            _b4846CodecGetAll.value = _b4846CodecGetAll.value.copy(
+                phase = if (mtuBlocked) "WAIT_MTU:currentCodec" else "WAIT_IDLE:${step.key}",
+                fieldStatus = _b4846CodecGetAll.value.fieldStatus +
+                    (step.key to if (mtuBlocked) "WAITING_FOR_MTU_NO_TX" else "WAITING_FOR_IDLE_NO_TX")
+            )
+            if (b4846AdmissionPolls == 1 || b4846AdmissionPolls % 30 == 0) {
+                appendEvent("B4847 GET_ALL WAIT_IDLE key=${step.key} waitedMs=$elapsed blockers=${busy.joinToString(",")}")
+            }
+            mainHandler.postDelayed({ b4846DispatchCodecGet() }, 37L)
+            return
+        }
+        if (b4846AdmissionPolls > 0) appendEvent("B4847 GET_ALL IDLE_ADMITTED key=${step.key} waits=$b4846AdmissionPolls")
+        val packet = PendingRemotePacket(
+            body = buildOfficialAtomMessageBodyWithProtoPayload(0, step.request, byteArrayOf()),
+            purpose = "b4847-codec-get:${step.key}",
+            label = "Codec GET ${step.key}",
+            commandId = step.request, packetId = 0, expectedResponseId = step.expected
+        )
+        if (!queueRemotePacket18_8(packet, local = step.local)) {
+            _b4846CodecGetAll.value = _b4846CodecGetAll.value.copy(
+                running = false, phase = "STOPPED_QUEUE_REJECTED",
+                fieldStatus = _b4846CodecGetAll.value.fieldStatus + (step.key to "QUEUE_REJECTED")
+            )
+            appendEvent("B4847 GET_ALL QUEUE_REJECTED step=${step.key}")
+            return
+        }
+        _b4846CodecGetAll.value = _b4846CodecGetAll.value.copy(
+            phase = "WAITING_RX:${step.key}",
+            fieldStatus = _b4846CodecGetAll.value.fieldStatus + (step.key to "QUEUED_WAIT_RX")
+        )
+        appendEvent("B4847 GET_ALL TX_QUEUE key=${step.key} cmd=0x${step.request.toString(16)} expected=0x${step.expected.toString(16)} local=${step.local} requestPacketId=0 payload=EMPTY")
+        val index = b4846CodecStepIndex
+        val runId = _b4846CodecGetAll.value.runId
+        val timeout = Runnable {
+            if (!_b4846CodecGetAll.value.running || runId != _b4846CodecGetAll.value.runId || b4846CodecStepIndex != index) return@Runnable
+            b4847CompleteStep(step.key, "TIMEOUT_NO_APP_RX", null, "expected=0x${step.expected.toString(16)}")
+        }
+        b4846CodecTimer = timeout
+        mainHandler.postDelayed(timeout, 1900L)
+    }
+
+    /** Application RX only, after strict AtomMessage length validation. */
+    private fun b4846CaptureCodecRx(messageType: Int, body: ByteArray, local: Boolean, packetId: Int) {
+        // Reuse existing typed Input responses. Recorder-assigned response packet IDs
+        // are NOT identical to request packetId=0 on the tested Shogun AG2.
+        if (local && _tcsPairingState.value.acceptWritten) {
+            val normalized = messageType and 0x7FFF
+            if (normalized == 0x0069 || normalized == 0x006A) {
+                val raw = protoVarintField(body, 1)
+                if (raw != null && raw in 0..255) {
+                    val key = if (normalized == 0x0069) "source" else "trigger"
+                    val value = if (key == "trigger" && raw in 0..1) {
+                        if (raw == 1) "On" else "Off"
+                    } else "ID $raw (enum unmapped)"
+                    val existing = _b4846CodecGetAll.value
+                    _b4846CodecGetAll.value = existing.copy(
+                        fieldStatus = existing.fieldStatus + (key to "OBSERVED_SHARED_INPUT_RX"),
+                        fieldValue = existing.fieldValue + (key to value)
+                    )
+                    appendEvent("B4847 SHARED_INPUT_TYPED_RX key=$key packetId=$packetId raw=$raw noDuplicateGet=1")
+                }
+            }
+        }
+        if (!_b4846CodecGetAll.value.running || b4846CodecStepIndex >= b4846CodecSteps.size) return
+        val step = b4846CodecSteps[b4846CodecStepIndex]
+        if (_b4846CodecGetAll.value.phase != "WAITING_RX:${step.key}") return
+        // Match current outstanding typed response + local flag, not arbitrary
+        // response packetId, which is recorder-generated and nonzero on AG2.
+        if (!local || (messageType and 0x7FFF) != step.expected) return
+        var status = "RX_APP_INVALID"
+        val value: String? = when (step.key) {
+            "preroll" -> {
+                val raw = protoVarintField(body, 1)
+                if (raw == 0 || raw == 1) {
+                    status = "RX_APP_DECODED"
+                    if (raw == 1) "On" else "Off"
+                } else raw?.let { "ID $it (unmapped)" }
+            }
+            "pulldown" -> {
+                // RecordAndPulldownFormatMsg field 1 is the nested record format.
+                // B4848 reads only scalar dimensions and a raw rate code from a
+                // FULLY validated 0x813C application RX. Never invent 59.94 from 59.
+                val format = protoLengthDelimitedField(body, 1)
+                val width = format?.let { protoVarintField(it, 1) }
+                val height = format?.let { protoVarintField(it, 2) }
+                val rateCode = format?.let { protoVarintField(it, 3) }
+                if (width != null && width in 640..8192 &&
+                    height != null && height in 360..4320) {
+                    val formatText = "${width}x${height}" +
+                        (if (rateCode != null && rateCode in 1..240) " / rate code $rateCode" else "")
+                    val snapshot = _b4846CodecGetAll.value
+                    _b4846CodecGetAll.value = snapshot.copy(
+                        fieldStatus = snapshot.fieldStatus + ("recordFormat" to "RX_APP_RAW_FORMAT"),
+                        fieldValue = snapshot.fieldValue + ("recordFormat" to formatText)
+                    )
+                    appendEvent("B4848 RECORD_FORMAT_RX source=0x813C width=$width height=$height rateCode=$rateCode raw=${format?.toHex()}")
+                } else {
+                    appendEvent("B4848 RECORD_FORMAT_UNVERIFIED source=0x813C raw=${body.toHex()}")
+                }
+                // Pulldown mode is a separate raw enum; no guessed mapping.
+                val mode = protoVarintField(body, 2)
+                // Store only an actual typed paired 0x813C RX from this GET run.
+                // Preserve the complete raw bytes so post-SET verification never
+                // relies on stale format labels or a partially delivered response.
+                if (width != null && width in 640..8192 && height != null && height in 360..4320 && rateCode != null &&
+                    mode != null && mode in 0..255) {
+                    _b4871FormatRx.value = B4871FormatRx(
+                        runId = _b4846CodecGetAll.value.runId,
+                        width = width, height = height, rateCode = rateCode,
+                        linkedPulldownId = mode, receivedHex = body.toHex()
+                    )
+                    appendEvent("B4871 FORMAT_TYPED_PAIR_RX runId=${_b4846CodecGetAll.value.runId} " +
+                        "rate=$rateCode mode=$mode raw=${body.toHex()}")
+                }
+                if (mode != null && mode in 0..255) {
+                    status = "RX_APP_RAW_ENUM"
+                    "ID $mode (unmapped)"
+                } else null
+            }
+            "currentCodec" -> {
+                val rawCodec = protoVarintField(body, 3)
+                val codec = rawCodec?.let { codecLogicalFromWire(it) }
+                val depthRaw = protoVarintField(body, 7)
+                // This AG2 advertises its codec capability IDs as packed field 4.
+                // Accept only unambiguous single-byte varints; never reinterpret
+                // an unknown/multi-byte payload as a list of valid codec IDs.
+                val packed = protoLengthDelimitedField(body, 4)
+                val allowed = packed?.takeIf { bytes ->
+                    bytes.isNotEmpty() && bytes.size <= 64 &&
+                        bytes.all { octet -> (octet.toInt() and 0x80) == 0 }
+                }?.map { it.toInt() and 0x7F }?.toSet()
+                if (allowed != null) {
+                    b4880CapabilityRawIds = allowed
+                    b4880CapabilityRunId = _b4846CodecGetAll.value.runId
+                    appendEvent("B4880 CODEC_CAPABILITY_RX run=$b4880CapabilityRunId " +
+                        "raw=${allowed.sorted().joinToString(",")} H265HQ52=${52 in allowed}")
+                } else {
+                    b4880CapabilityRawIds = emptySet()
+                    b4880CapabilityRunId = -1
+                    appendEvent("B4880 CODEC_CAPABILITY_UNVERIFIED raw=${packed?.toHex() ?: "none"}")
+                }
+                if (codec != null && (depthRaw == null || depthRaw in 0..2)) {
+                    val depth = depthRaw ?: 0
+                    _codecHardwareProfile.value = codec to depth
+                    // Read-only capability GET must pair with THIS fresh 0x8643 run.
+                    b48102LatestCodecRaw = rawCodec
+                    b48102LatestCodecBitDepthRaw = depth
+                    b48102LatestCodecRunId = _b4846CodecGetAll.value.runId
+                    status = "RX_APP_DECODED"
+                    appendEvent("B4880 CODEC_RX_NORMALIZED raw=$rawCodec logical=$codec bitDepth=$depth")
+                    if (b48136FamilyLastAttempt != null) {
+                        android.util.Log.i("B48136FamilyAttempt", "GET_RX " +
+                            "seq=$b48136FamilyAttemptSeq actual=$codec/$depth " +
+                            "raw=$rawCodec expected=$b48136FamilyLastAttempt " +
+                            "source=$b48136FamilyLastSource " +
+                            "sameFamily=${b48121ActionFamily(codec) == b48121ActionFamily(b48136FamilyLastAttempt!!.first)} " +
+                            "run=${_b4846CodecGetAll.value.runId} " +
+                            "completedGetAllNotYetProven=true")
+                    }
+                    // B48.131 passive proof only; verification also requires
+                    // completion of this entire fresh GetAll run in the gate.
+                    if (b48131FamilyAck1Target != null) {
+                        val familySeen = b48121ActionFamily(codec) ==
+                            b48121ActionFamily(b48131FamilyAck1Target!!.first) &&
+                            b48121ActionFamily(codec) != b48131FamilySourceKey
+                        android.util.Log.i("B48131FamilyCycle", "FRESH_GET_FAMILY " +
+                            "run=${_b4846CodecGetAll.value.runId} raw=$rawCodec " +
+                            "logical=$codec depth=$depth target=$b48131FamilyAck1Target " +
+                            "familyMatches=$familySeen completeRunStillRequired=true")
+                    }
+                    if (b48121LastCodecTrialTarget != null) {
+                        android.util.Log.i("B48121CodecGet", "FRESH_CODEC_RX " +
+                            "raw=$rawCodec logical=$codec depth=$depth " +
+                            "run=${_b4846CodecGetAll.value.runId} " +
+                            "lastTarget=$b48121LastCodecTrialTarget physicalRequired=true")
+                    }
+                    if (b48123H265LastTarget != null) {
+                        val matched = b48123H265LastTarget == (codec to depth) &&
+                            b48123H265LastAck2 &&
+                            _b4846CodecGetAll.value.runId > b48121LastCodecTrialGetRun
+                        android.util.Log.i("B48123H265Cycle", "FRESH_GET_OBSERVED " +
+                            "run=${_b4846CodecGetAll.value.runId} target=$b48123H265LastTarget " +
+                            "current=$codec/$depth ack2=$b48123H265LastAck2 " +
+                            "matching=$matched completeGetStillRequired=true " +
+                            "physicalRecorderCheckByOperator=true")
+                    }
+                    if (B48110H265PilotLedger.queued) {
+                        android.util.Log.i("B48111H265Readback", "FRESH_CODEC_RX " +
+                            "raw=$rawCodec logical=$codec depth=$depth " +
+                            "run=${_b4846CodecGetAll.value.runId} source=0x8643 " +
+                            "physicalConfirmationStillRequired=true")
+                    }
+                    "codec=$codec bitDepth=$depth"
+                } else null
+            }
+            else -> null
+        }
+        b4847CompleteStep(step.key, status, value,
+            "response=0x${messageType.toString(16)} local=$local responsePacketId=$packetId raw=${body.toHex()}")
+    }
+
+    /** Passive non-accepting observer: retained strict demux rejects incomplete pages. */
+    private fun b4847ObserveTruncatedRecordPage(messageType: Int, payload: ByteArray,
+                                                declaredLen: Int, local: Boolean, packetId: Int) {
+        if (!local || (messageType and 0x7FFF) != 0x0643) return
+        val actualLen = (payload.size - 5).coerceAtLeast(0)
+        appendEvent("B4847 RECORD_PAGE_TRUNCATED responsePacketId=$packetId declared=$declaredLen actual=$actualLen valid=false")
+        if (_b4846CodecGetAll.value.running &&
+            b4846CodecStepIndex < b4846CodecSteps.size &&
+            b4846CodecSteps[b4846CodecStepIndex].key == "currentCodec" &&
+            _b4846CodecGetAll.value.phase == "WAITING_RX:currentCodec") {
+            b4847CompleteStep("currentCodec", "RX_APP_TRUNCATED_NOT_VERIFIED", null,
+                "responsePacketId=$packetId declared=$declaredLen actual=$actualLen")
+        }
+    }
+
+    private fun b4847CompleteStep(key: String, status: String, value: String?, detail: String) {
+        if (!_b4846CodecGetAll.value.running || b4846CodecStepIndex >= b4846CodecSteps.size) return
+        val expected = b4846CodecSteps[b4846CodecStepIndex]
+        if (key != expected.key || _b4846CodecGetAll.value.phase != "WAITING_RX:$key") return
+        b4846CodecTimer?.let { mainHandler.removeCallbacks(it) }
+        b4846CodecTimer = null
+        val prior = _b4846CodecGetAll.value
+        _b4846CodecGetAll.value = prior.copy(
+            completed = b4846CodecStepIndex + 1,
+            fieldStatus = prior.fieldStatus + (key to status),
+            // Preserve an earlier complete typed RX if this later refresh fails.
+            // Status still reports the *new* timeout/rejection independently.
+            fieldValue = if (value == null) prior.fieldValue else prior.fieldValue + (key to value)
+        )
+        appendEvent("B4847 GET_ALL STEP_RESULT key=$key status=$status value=${value ?: "UNVERIFIED"} $detail")
+        b4846CodecStepIndex++
+        mainHandler.postDelayed({ b4846DispatchCodecGet() }, 100L)
     }
 
     /**
@@ -11605,101 +14007,1709 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
      */
     // B47.68: no per-process one-use lockout. The UI still requires a NEW complete
     // source 5 / TC source 5 / Offset GET and explicit confirmation before EVERY write.
+    // B48.33.2: a user CONFIRM reserves one experimental SET. Transmit only
+    // from the existing serialized PacketLink tick after current GET/ATT drains.
+    // No extra command thread, no retry of an actual buffer attempt, no ACK claim.
+    private data class B48334OffsetReservation(
+        val target: Int,
+        val before: Int,
+        val acceptedAtMs: Long,
+        val owner: BluetoothGatt
+    )
+    private var b48334OffsetPending: B48334OffsetReservation? = null
+    private var b48334OffsetQueuedThisConnection = false
+    private var b48334OffsetAdmissionStatus = "IDLE"
+    // B48.34: readback must be NEWER than actual tick buffer admission.
+    private var b48334LastQueuedOffsetAtMs = 0L
+
+
+    /** Read-only operator status. Never implies firmware ACK. */
+    fun b48334ReadOffsetAdmissionStatus(): String = b48334OffsetAdmissionStatus
+
+    /** Cancel only a NOT-YET-QUEUED reservation, e.g. when bottom sheet closes. */
+    fun b48334CancelPendingOffset(): Boolean {
+        val pending = b48334OffsetPending ?: return false
+        b48334OffsetPending = null
+        b48334OffsetAdmissionStatus = "NO_TX:${pending.target}:${pending.before}"
+        android.util.Log.w("AtomRemoteB48334", "OFFSET_RESERVATION_CANCEL reason=operator_left_sheet " +
+            "target=${pending.target} before=${pending.before} NO_TX=true")
+        return true
+    }
+
+    private fun b48334CancelOffset(reason: String) {
+        val pending = b48334OffsetPending ?: return
+        b48334OffsetPending = null
+        b48334OffsetAdmissionStatus = "NO_TX:${pending.target}:${pending.before}"
+        android.util.Log.w("AtomRemoteB48334", "OFFSET_RESERVATION_CANCEL reason=$reason " +
+            "target=${pending.target} before=${pending.before} NO_TX=true noAutoRetry=true")
+    }
+
+    private fun b48334AdmitOffsetInsideTick() {
+        val request = b48334OffsetPending ?: return
+        val age = android.os.SystemClock.elapsedRealtime() - request.acceptedAtMs
+        if (age !in 0L..8000L) { b48334CancelOffset("timeout_8000ms"); return }
+        if (gatt !== request.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61) {
+            b48334CancelOffset("connection_or_bootstrap_changed"); return
+        }
+        // ATT and other PacketLink exchanges may be busy, but are never bypassed.
+        if (b4810DateSetPending != null || b4817FormatSetPending != null ||
+            b48242SourceSetPending != null || b4827CounterSetPending != null ||
+            b4828CounterSetPending != null || pendingRemotePacket != null ||
+            packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b48334OffsetPending = null // consume BEFORE buffer attempt; no automatic retry
+        val proto = byteArrayOf(0x08, request.target.toByte()) // experimental f1, 0..20
+        android.util.Log.i("AtomRemoteB48334", "OFFSET_SET_TICK cmd=0x0452 " +
+            "target=${request.target} before=${request.before} proto=${proto.toHex()} " +
+            "ageMs=$age ack=UNVERIFIED oneShot=true")
+        val label = "B4767.OffsetSetPilot"
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x0452, proto = proto,
+            purpose = "settings-b4767-airglu-offset-one-shot", label = label, local = true)
+        if (!queued && pendingRemotePacket?.label == label) {
+            pendingRemotePacket = null
+            pendingRemoteFrameWritten = false
+        }
+        if (queued) {
+            b48334OffsetQueuedThisConnection = true
+            b48334LastQueuedOffsetAtMs = android.os.SystemClock.elapsedRealtime()
+        }
+        b48334OffsetAdmissionStatus =
+            (if (queued) "QUEUED:" else "NO_TX:") + "${request.target}:${request.before}"
+        android.util.Log.i("AtomRemoteB48334", "OFFSET_BUFFER_RESULT queued=$queued " +
+            "target=${request.target} before=${request.before} ack=UNVERIFIED " +
+            "postGet=${if (queued) "REQUIRED" else "NOT_ALLOWED"} noAutoRetry=true")
+    }
+
+    /** B48.34: GET-only rearm for AirGlu offset. Never queues commands.
+     * The UI passes values decoded from one completed fresh 0x844D, 0x844E,
+     * 0x844F triple GET. This gate matches the exact most recently buffered
+     * target and strictly newer readback timestamp. Any mismatch stays locked.
+     */
+    fun b4834RearmOffsetAfterReadback(
+        readValue: Int, selectedSource: Int, tcSource: Int, freshGetAtMs: Long
+    ): Boolean {
+        val queuedStatus = b48334OffsetAdmissionStatus
+        val ok = gatt != null && b48334OffsetPending == null &&
+            b48334OffsetQueuedThisConnection &&
+            queuedStatus.startsWith("QUEUED:") &&
+            selectedSource == 5 && tcSource == 5 && readValue in 0..20 &&
+            b48334LastQueuedOffsetAtMs > 0L &&
+            freshGetAtMs > b48334LastQueuedOffsetAtMs &&
+            android.os.SystemClock.elapsedRealtime() - freshGetAtMs in 0L..30000L &&
+            queuedStatus.substringAfter("QUEUED:").substringBefore(":").toIntOrNull() == readValue
+        if (ok) {
+            b48334OffsetQueuedThisConnection = false
+            b48334OffsetAdmissionStatus = "VERIFIED:$readValue"
+            b48334LastQueuedOffsetAtMs = 0L
+        }
+        android.util.Log.i("AtomRemoteB4834", "OFFSET_READBACK_REARM " +
+            "granted=$ok read=$readValue source=$selectedSource tc=$tcSource " +
+            "queuedStatus=$queuedStatus freshAtMs=$freshGetAtMs NO_TX=true")
+        return ok
+    }
+
+    /** Returns a LOCAL RESERVATION only, not a transmitted command or ACK. */
     fun b4767SendAirGluOffsetPilot(
         target: Int, observedBefore: Int, sourceGet: Int, timecodeSource: Int
     ): Boolean {
+        val owner = gatt
         val validTransition = target in 0..20 && observedBefore in 0..20 &&
-            target != observedBefore
-        val ready = validTransition && sourceGet == 5 && timecodeSource == 5 &&
-            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
-            packetLink18Primed && !remoteBootstrapActive && pendingRemotePacket == null &&
-            // B47.82: ATT can be busy while the independent PacketLink TX buffer is READY.
-            // Never bypass PacketLink arbitration; its serialized 10ms process tick waits for ATT idle.
-            packetLink18.state().toString() == "READY" && packetLink18.bufferedPacketSize() == 0 &&
-            packetLink18.peerCredit() && outputR21MtuBytes >= 61
-        if (!ready) {
-            android.util.Log.w("AtomRemoteB4767", "SET_PILOT_BLOCKED target=$target before=$observedBefore source=$sourceGet tcSource=$timecodeSource " +
-                "validTransition=$validTransition accept=${_tcsPairingState.value.acceptWritten} remote=${_tcsRemoteState.value.available} " +
-                "primed=$packetLink18Primed bootstrap=$remoteBootstrapActive pendingPacket=${pendingRemotePacket != null} " +
-                "opInFlight=$operationInFlight pendingOps=${pendingOps.size} plinkState=${packetLink18.state()} plinkBuffered=${packetLink18.bufferedPacketSize()} credit=${packetLink18.peerCredit()} mtu=$outputR21MtuBytes noTX=true")
+            target != observedBefore && sourceGet == 5 && timecodeSource == 5
+        val eligible = validTransition && owner != null &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            b48334OffsetPending == null && !b48334OffsetQueuedThisConnection &&
+            packetLinkProcessEnabled && _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !remoteBootstrapActive && outputR21MtuBytes >= 61 &&
+            b4810DateSetPending == null && b4817FormatSetPending == null
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB48334", "OFFSET_RESERVATION_BLOCKED " +
+                "target=$target before=$observedBefore source=$sourceGet tc=$timecodeSource " +
+                "eligible=$eligible alreadyQueued=$b48334OffsetQueuedThisConnection " +
+                "pending=${b48334OffsetPending != null} NO_TX=true")
             return false
         }
-        // Experimental f1 varint in numeric 0..20 only. Explicit zero field for 0.
-        // Neither zero nor values 3..20 are hardware-proven; no frame unit claim.
-        val protoCandidate = byteArrayOf(0x08, target.toByte())
-        android.util.Log.i("AtomRemoteB4767", "SET_PILOT_INTENT cmd=0x0452 candidate=${protoCandidate.toHex()} target=$target baseline=$observedBefore experimental=true noAutoRetry=true range=0..20")
-        val queued = enqueueOfficialRemoteCommandProtoPayload(
-            commandId = 0x0452,
-            proto = protoCandidate,
-            purpose = "settings-b4767-airglu-offset-one-shot",
-            label = "B4767.OffsetSetPilot",
-            local = true
-        )
-        // Failed PacketLink buffer admission must not leave an orphaned pending pilot.
-        if (!queued && pendingRemotePacket?.label == "B4767.OffsetSetPilot") {
+        b48334OffsetPending = B48334OffsetReservation(
+            target, observedBefore, android.os.SystemClock.elapsedRealtime(), owner)
+        b48334OffsetAdmissionStatus = "RESERVED:$target:$observedBefore"
+        android.util.Log.i("AtomRemoteB48334", "OFFSET_SET_RESERVED cmd=0x0452 " +
+            "target=$target before=$observedBefore state=${packetLink18.state()} " +
+            "NO_TX_YET=true oneShot=true maxWaitMs=8000")
+        return true
+    }
+
+
+    /** B48.24.2: one operator-confirmed EXPERIMENTAL SourceSet reservation.
+     * The existing PacketLink process tick is the only path allowed to buffer
+     * the candidate packet. No direct BLE write, no polling or retry sender.
+     * One outstanding reservation per GATT identity. A new user tap after a
+     * successful, fresh dual-GET readback can start the next SET. On failure,
+     * do not rearm or auto-retry; each choice still uses one serialized tick.
+     */
+    private data class B48242SourceSetReservation(
+        val target: Int,
+        val before: Int,
+        val acceptedAtMs: Long,
+        val owner: BluetoothGatt
+    )
+    private var b48242SourceSetPending: B48242SourceSetReservation? = null
+    private var b4824SourceSetAttemptedThisConnection = false
+    // B48.25: target is set ONLY after actual packet buffer admission. Later caller
+    // must provide fresh matching 0x844D + 0x844E source readbacks for this target
+    // before one subsequent selection is considered. UI also checks GET timestamps.
+    private var b4825LastQueuedSourceTarget: Int? = null
+
+    private fun b48242DropSourceReservation(reason: String) {
+        if (b48242SourceSetPending == null) return
+        b48242SourceSetPending = null
+        android.util.Log.w("AtomRemoteB4824", "SOURCE_SET_RESERVATION_CANCEL reason=$reason NO_TX=true noAutoRetry=true")
+        appendEvent("B48242 SOURCE_SET_RESERVATION_CANCEL reason=$reason NO_TX=true")
+    }
+
+    /** Called ONLY by the existing serialized PacketLink process tick.
+     * A transient READING/WRITING phase is expected and must not be treated
+     * as a rejected user action. The reservation expires after 8 seconds.
+     */
+    private fun b48242AdmitSourceSetInsideTick() {
+        val request = b48242SourceSetPending ?: return
+        val age = android.os.SystemClock.elapsedRealtime() - request.acceptedAtMs
+        if (age !in 0L..8000L) {
+            b48242DropSourceReservation("timeout_8000ms")
+            return
+        }
+        if (gatt !== request.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61) {
+            b48242DropSourceReservation("connection_or_bootstrap_changed")
+            return
+        }
+        if (b4810DateSetPending != null || b4817FormatSetPending != null ||
+            pendingRemotePacket != null || packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b48242SourceSetPending = null // consume BEFORE any queue attempt; never auto retry
+        val proto = byteArrayOf(0x08, request.target.toByte())
+        android.util.Log.i("AtomRemoteB4824", "SOURCE_SET_TICK cmd=0x044E " +
+            "proto=${proto.toHex()} target=${request.target} before=${request.before} " +
+            "ageMs=$age oneShot=true ack=UNVERIFIED")
+        val label = "B4824.TimecodeSourceSetPilot"
+        val admitted = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x044E, proto = proto,
+            purpose = "settings-b4824-timecode-source-single-pilot", label = label, local = true)
+        if (!admitted && pendingRemotePacket?.label == label) {
             pendingRemotePacket = null
             pendingRemoteFrameWritten = false
         }
-        android.util.Log.i("AtomRemoteB4782", "OFFSET_BUFFER_RESULT accepted=$queued attInFlight=$operationInFlight packetLink=${packetLink18.state()} buffered=${packetLink18.bufferedPacketSize()} ack=UNVERIFIED postGet=REQUIRED")
-        // A queue result is NOT an ACK or a confirmed setting change.
-        android.util.Log.i("AtomRemoteB4768", "AIRGLU_SET_QUEUE target=$target prior=$observedBefore queued=$queued response=UNKNOWN postGet=REQUIRED retry=false")
-        android.util.Log.i("AtomRemoteB4767", "SET_PILOT_QUEUE_RESULT target=$target queued=$queued ack=UNVERIFIED hardware=UNVERIFIED noAutoRetry=true")
+        if (admitted) b4825LastQueuedSourceTarget = request.target
+        android.util.Log.i("AtomRemoteB4824", "SOURCE_SET_BUFFER_RESULT queued=$admitted " +
+            "target=${request.target} before=${request.before} " +
+            "ack=UNVERIFIED postGet=REQUIRED attemptConsumed=true noAutoRetry=true")
+        appendEvent("B48242 SOURCE_SET_BUFFER_RESULT queued=$admitted target=${request.target} " +
+            "ack=UNVERIFIED noRetry=true")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b4824SendTimecodeSourceOneShotPilot(
+        target: Int, observedBefore: Int, sourceGet: Int,
+        counterGet: Int, operatorConfirmedIdle: Boolean
+    ): Boolean {
+        val choices = setOf(0, 1, 2, 4, 5)
+        val candidateValid = operatorConfirmedIdle && target in choices &&
+            observedBefore in choices && target != observedBefore &&
+            sourceGet == observedBefore && counterGet == observedBefore
+        val owner = gatt
+        // One initial Source SET per connection. After that, a subsequent user tap
+        // is admitted ONLY when the last actually queued target matches BOTH
+        // recorder sources supplied by the UI fresh grouped GET. No timed rearm.
+        val rearmByMatchedReadback = b4824SourceSetAttemptedThisConnection &&
+            b4825LastQueuedSourceTarget != null &&
+            b4825LastQueuedSourceTarget == observedBefore &&
+            sourceGet == observedBefore && counterGet == observedBefore
+        val eligible = candidateValid && owner != null &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            (!b4824SourceSetAttemptedThisConnection || rearmByMatchedReadback) &&
+            b48242SourceSetPending == null &&
+            b4810DateSetPending == null && b4817FormatSetPending == null &&
+            packetLinkProcessEnabled && _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB4824", "SOURCE_SET_BLOCKED target=$target " +
+                "before=$observedBefore sourceGet=$sourceGet tcGet=$counterGet " +
+                "candidateValid=$candidateValid attempted=$b4824SourceSetAttemptedThisConnection " +
+                "packetLink=${packetLink18.state()} NO_TX=true")
+            return false
+        }
+        if (rearmByMatchedReadback) {
+            // Consume the previous success ticket before reserving the next write.
+            // A failed/expired attempt cannot silently become a new SET attempt.
+            b4825LastQueuedSourceTarget = null
+            android.util.Log.i("AtomRemoteB4825", "SOURCE_SET_NEXT_GRANTED prior=$observedBefore " +
+                "by=dual_source_get_match ack=UNVERIFIED")
+        }
+        b4824SourceSetAttemptedThisConnection = true // one outstanding reservation only
+        b48242SourceSetPending = B48242SourceSetReservation(
+            target, observedBefore, android.os.SystemClock.elapsedRealtime(), owner)
+        android.util.Log.i("AtomRemoteB4824", "SOURCE_SET_RESERVED cmd=0x044E " +
+            "target=$target before=$observedBefore state=${packetLink18.state()} " +
+            "oneShot=true localReservationOnly=true NO_TX_YET=true")
+        appendEvent("B48242 SOURCE_SET_RESERVED target=$target before=$observedBefore " +
+            "state=${packetLink18.state()} NO_TX_YET=true")
+        return true // a local reservation, NEVER a claim of TX or recorder ACK
+    }
+
+
+    // B48.27: EXPERIMENTAL TimecodeSet 0x0450. Mac x86_64/ARM64 constructors
+    // accept six input parameters. This path ONLY tests a bounded +1 second on
+    // idle Record Run (source 0); all raw fields except seconds are preserved.
+    // No counter SET for sources 1, 2, 4, 5. No background write, no retry.
+    private data class B4827CounterSetReservation(
+        val hour: Int, val minute: Int, val beforeSecond: Int,
+        val rawFrame: Int, val rawFlag: Int, val source: Int,
+        val owner: BluetoothGatt, val acceptedAtMs: Long
+    )
+    private var b4827CounterSetPending: B4827CounterSetReservation? = null
+    private var b4827CounterAttemptedThisConnection = false
+
+    private fun b4827CancelCounter(reason: String) {
+        if (b4827CounterSetPending == null) return
+        b4827CounterSetPending = null
+        android.util.Log.w("AtomRemoteB4827", "COUNTER_SET_RESERVATION_CANCEL reason=$reason NO_TX=true noRetry=true")
+        appendEvent("B4827 COUNTER_SET_RESERVATION_CANCEL reason=$reason NO_TX=true")
+    }
+
+    /** Pure serialization candidate; every field explicitly encoded even when zero.
+     * f1=HH, f2=MM, f3=SS, f4=raw frame, f5=raw Boolean, f6=source ID.
+     * Range is deliberately restricted to single-byte varints in this pilot.
+     */
+    private fun b4827CounterPlusOneProto(p: B4827CounterSetReservation): ByteArray = byteArrayOf(
+        0x08, p.hour.toByte(), 0x10, p.minute.toByte(),
+        0x18, (p.beforeSecond + 1).toByte(), 0x20, p.rawFrame.toByte(),
+        0x28, p.rawFlag.toByte(), 0x30, p.source.toByte()
+    )
+
+    /** Called ONLY inside existing serialized PacketLink 10ms tick. */
+    private fun b4827AdmitCounterInsideTick() {
+        val p = b4827CounterSetPending ?: return
+        val age = android.os.SystemClock.elapsedRealtime() - p.acceptedAtMs
+        if (age !in 0L..8000L) { b4827CancelCounter("timeout_8000ms"); return }
+        if (gatt !== p.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61) {
+            b4827CancelCounter("connection_or_bootstrap_changed"); return
+        }
+        if (b48242SourceSetPending != null || b4810DateSetPending != null ||
+            b4817FormatSetPending != null || pendingRemotePacket != null ||
+            packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b4827CounterSetPending = null // consume BEFORE enqueue, no retry path
+        val proto = b4827CounterPlusOneProto(p)
+        val label = "B4827.TimecodeCounterSetPilot"
+        android.util.Log.i("AtomRemoteB4827", "COUNTER_SET_TICK cmd=0x0450 " +
+            "source=0 baseline=${p.hour}:${p.minute}:${p.beforeSecond}:${p.rawFrame} " +
+            "flag=${p.rawFlag} targetSecond=${p.beforeSecond + 1} proto=${proto.toHex()} " +
+            "ageMs=$age experimental=true oneShot=true ack=UNVERIFIED")
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x0450, proto = proto,
+            purpose = "settings-b4827-timecode-counter-plus-one-pilot",
+            label = label, local = true)
+        if (!queued && pendingRemotePacket?.label == label) {
+            pendingRemotePacket = null
+            pendingRemoteFrameWritten = false
+        }
+        android.util.Log.i("AtomRemoteB4827", "COUNTER_SET_BUFFER_RESULT queued=$queued " +
+            "targetSecond=${p.beforeSecond + 1} ack=UNVERIFIED postGet=REQUIRED " +
+            "attemptConsumed=true noAutoRetry=true")
+        appendEvent("B4827 COUNTER_SET_BUFFER_RESULT queued=$queued targetSecond=${p.beforeSecond + 1} " +
+            "ack=UNVERIFIED noRetry=true")
+    }
+
+    /** One local reservation, NOT a transmitted packet or ACK. Must be called
+     * from a deliberate UI confirmation after a recent matched dual-source GET.
+     * One attempt per GATT connection, regardless of result; no auto restore.
+     */
+    @SuppressLint("MissingPermission")
+    fun b4827ReserveRecordRunCounterPlusOne(
+        hour: Int, minute: Int, second: Int, rawFrame: Int,
+        rawFlag: Int, source: Int, selectedSource: Int, operatorIdle: Boolean
+    ): Boolean {
+        val owner = gatt
+        val valid = operatorIdle && source == 0 && selectedSource == 0 &&
+            hour in 0..23 && minute in 0..59 && second in 0..58 &&
+            rawFrame in 0..59 && rawFlag in 0..1
+        val eligible = valid && owner != null &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            !b4827CounterAttemptedThisConnection && b4827CounterSetPending == null &&
+            b48242SourceSetPending == null && b4810DateSetPending == null &&
+            b4817FormatSetPending == null && packetLinkProcessEnabled &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
+            packetLink18Primed && !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB4827", "COUNTER_SET_BLOCKED source=$source " +
+                "selected=$selectedSource valid=$valid attempted=$b4827CounterAttemptedThisConnection " +
+                "state=${packetLink18.state()} NO_TX=true")
+            return false
+        }
+        b4827CounterAttemptedThisConnection = true
+        b4827CounterSetPending = B4827CounterSetReservation(
+            hour, minute, second, rawFrame, rawFlag, source,
+            owner, android.os.SystemClock.elapsedRealtime())
+        android.util.Log.i("AtomRemoteB4827", "COUNTER_SET_RESERVED cmd=0x0450 " +
+            "before=$hour:$minute:$second:$rawFrame rawFlag=$rawFlag source=$source " +
+            "targetSecond=${second + 1} NO_TX_YET=true")
+        appendEvent("B4827 COUNTER_SET_RESERVED source=0 targetSecond=${second + 1} NO_TX_YET=true")
+        return true
+    }
+
+    // B48.29: Extend the B48.28 Record Run pilot WITHOUT changing proven 0x0450
+    // packet schema or PacketLink admission. Other source modes are experimental:
+    // no firmware acceptance or physical counter mutation is assumed.
+    // One explicit absolute HH/MM/SS target per SET; frame/flag preserved.
+    private data class B4828CounterReservation(
+        val hour: Int, val minute: Int, val second: Int,
+        val frame: Int, val flag: Int, val source: Int,
+        val targetHour: Int, val targetMinute: Int, val targetSecond: Int,
+        val owner: BluetoothGatt, val acceptedAtMs: Long
+    )
+    private var b4828CounterSetPending: B4828CounterReservation? = null
+    private var b4828CounterAttemptedThisConnection = false
+    // B48.29.1: a consumed one-shot can be released only after the UI has
+    // verified a NEW matching Source+Counter GET after transport delivery.
+    // Never rearm a reservation that was cancelled, expired or not buffered.
+    private var b48291CounterLastQueued: B4828CounterReservation? = null
+    // A mode with a fresh GET mismatch may not be blindly repeated, even
+    // after a different source successfully uses its own one-shot ticket.
+    private val b48293FailedCounterSourcesThisConnection = mutableSetOf<Int>()
+
+    private fun b4828CancelCounter(reason: String) {
+        if (b4828CounterSetPending == null) return
+        b4828CounterSetPending = null
+        android.util.Log.w("AtomRemoteB4828", "COUNTER_EDIT_RESERVATION_CANCEL reason=$reason NO_TX=true")
+        appendEvent("B4828 COUNTER_EDIT_RESERVATION_CANCEL reason=$reason NO_TX=true")
+    }
+
+    private fun b4828CounterProto(p: B4828CounterReservation): ByteArray = byteArrayOf(
+        0x08, p.targetHour.toByte(), 0x10, p.targetMinute.toByte(),
+        0x18, p.targetSecond.toByte(), 0x20, p.frame.toByte(),
+        0x28, p.flag.toByte(), 0x30, p.source.toByte()
+    )
+
+    private fun b4828AdmitCounterInsideTick() {
+        val p = b4828CounterSetPending ?: return
+        // B48.29.4 fail-closed even if an old caller bypasses final UI.
+        if (p.source !in setOf(0, 1)) {
+            b4828CancelCounter("read_only_counter_source_${p.source}")
+            return
+        }
+        val age = android.os.SystemClock.elapsedRealtime() - p.acceptedAtMs
+        if (age !in 0L..8000L) { b4828CancelCounter("timeout_8000ms"); return }
+        if (gatt !== p.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61) {
+            b4828CancelCounter("connection_or_bootstrap_changed"); return
+        }
+        if (b48242SourceSetPending != null || b4827CounterSetPending != null ||
+            b4810DateSetPending != null || b4817FormatSetPending != null ||
+            pendingRemotePacket != null || packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b4828CounterSetPending = null // consume BEFORE queue, never retry
+        val proto = b4828CounterProto(p)
+        val label = "B4828.TimecodeCounterEditPilot"
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_TICK cmd=0x0450 source=${p.source} " +
+            "before=${p.hour}:${p.minute}:${p.second}:${p.frame} " +
+            "target=${p.targetHour}:${p.targetMinute}:${p.targetSecond}:${p.frame} " +
+            "flag=${p.flag} proto=${proto.toHex()} ageMs=$age oneShot=true ack=UNVERIFIED")
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x0450, proto = proto,
+            purpose = "settings-b4829-source-aware-counter-edit-pilot",
+            label = label, local = true)
+        if (!queued && pendingRemotePacket?.label == label) {
+            pendingRemotePacket = null
+            pendingRemoteFrameWritten = false
+        }
+        if (queued) b48291CounterLastQueued = p // consumed only after verified GET; no auto unlock
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_BUFFER_RESULT queued=$queued " +
+            "oneShot=true noAutoRetry=true ack=UNVERIFIED")
+        appendEvent("B4828 COUNTER_EDIT_BUFFER_RESULT queued=$queued noRetry=true")
+    }
+
+    /** B48.29.1: grant one more MANUAL counter SET after proof of last attempt.
+     * The caller must have observed TRANSPORT DELIVERED and a new, complete,
+     * exact six-field 0x844E counter GET plus the matching 0x844D source GET.
+     * This GATT layer independently binds that proof to the exact packet it
+     * buffered on the same GATT owner. It never sends, schedules or retries TX.
+     * For unverified modes the UI additionally requires physical confirmation.
+     */
+    fun b48291RearmCounterAfterVerifiedReadback(
+        source: Int, hour: Int, minute: Int, second: Int, frame: Int, flag: Int
+    ): Boolean {
+        val ticket = b48291CounterLastQueued
+        val owner = gatt
+        val valid = ticket != null && owner != null && owner === ticket.owner &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            b4828CounterAttemptedThisConnection && b4828CounterSetPending == null &&
+            b4827CounterSetPending == null && b48242SourceSetPending == null &&
+            (pendingRemotePacket?.label != "B4828.TimecodeCounterEditPilot") &&
+            ticket.source == source && ticket.targetHour == hour &&
+            ticket.targetMinute == minute && ticket.targetSecond == second &&
+            ticket.frame == frame && ticket.flag == flag &&
+            source in setOf(0, 1) && packetLinkProcessEnabled &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
+            packetLink18Primed && !remoteBootstrapActive
+        if (!valid) {
+            android.util.Log.w("AtomRemoteB48291", "COUNTER_NEXT_BLOCKED source=$source " +
+                "ticket=${ticket?.source} ownerMatch=${owner != null && owner === ticket?.owner} " +
+                "NO_TX=true rearm=false")
+            return false
+        }
+        b48291CounterLastQueued = null // consume the ticket BEFORE reopening the gate
+        b4828CounterAttemptedThisConnection = false
+        android.util.Log.i("AtomRemoteB48291", "COUNTER_NEXT_GRANTED source=$source " +
+            "verified=$hour:$minute:$second:$frame flag=$flag freshReadbackRequired=true " +
+            "noTX=true nextManualEditOnly=true")
+        appendEvent("B48291 COUNTER_NEXT_GRANTED source=$source NO_TX=true")
+        return true
+    }
+
+    /** B48.29.3: release the GLOBAL counter latch for a DIFFERENT source only.
+     * Called after an explicit new grouped GET verified selected and counter
+     * source IDs match, following a prior delivered-but-mismatched counter SET.
+     * Caller-supplied GET is not firmware ACK; this method NEVER transmits.
+     * The old source is blacklisted for the remainder of this BLE owner.
+     */
+    fun b48293RearmForVerifiedNewSourceAfterMismatch(
+        failedSource: Int, newSource: Int
+    ): Boolean {
+        val ticket = b48291CounterLastQueued
+        val owner = gatt
+        val pendingIsClear = pendingRemotePacket == null &&
+            b4828CounterSetPending == null && b4827CounterSetPending == null &&
+            b48242SourceSetPending == null && b4810DateSetPending == null &&
+            b4817FormatSetPending == null
+        val valid = android.os.Looper.myLooper() == mainHandler.looper &&
+            ticket != null && owner != null && ticket.owner === owner &&
+            b4828CounterAttemptedThisConnection && pendingIsClear &&
+            ticket.source == failedSource &&
+            failedSource in setOf(0, 1) &&
+            newSource in setOf(0, 1) && newSource != failedSource &&
+            newSource !in b48293FailedCounterSourcesThisConnection &&
+            packetLinkProcessEnabled && _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!valid) {
+            android.util.Log.w("AtomRemoteB48293", "COUNTER_NEW_SOURCE_REARM_BLOCKED " +
+                "failedSource=$failedSource newSource=$newSource " +
+                "ticket=${ticket?.source} pendingClear=$pendingIsClear " +
+                "noTX=true noRetry=true")
+            return false
+        }
+        b48293FailedCounterSourcesThisConnection.add(failedSource)
+        b48291CounterLastQueued = null // consume old ticket; never duplicate it
+        b4828CounterAttemptedThisConnection = false
+        android.util.Log.i("AtomRemoteB48293", "COUNTER_NEW_SOURCE_REARM_GRANTED " +
+            "failedSource=$failedSource newSource=$newSource " +
+            "failedSourceBlacklisted=true noTX=true nextManualOnly=true")
+        appendEvent("B48293 COUNTER_NEW_SOURCE_REARM_GRANTED noTX=true")
+        return true
+    }
+
+    /** B48.33 source-aware one-shot reservation. Allow bounded multi-field absolute target,
+     * clock carry, negative target, unverified source ID or stale connection.
+     * UI must first verify both source GETs and explicit operator consent for
+     * non-Record-Run modes. No firmware acceptance of other modes is assumed.
+     */
+    @SuppressLint("MissingPermission")
+    fun b4828ReserveRecordRunCounterEdit(
+        hour: Int, minute: Int, second: Int, frame: Int, flag: Int, source: Int,
+        targetHour: Int, targetMinute: Int, targetSecond: Int, operatorIdle: Boolean
+    ): Boolean {
+        val changes = listOf(targetHour - hour, targetMinute - minute, targetSecond - second)
+        val changedCounter = changes.any { it != 0 }
+        // B48.33 permits any bounded absolute HH/MM/SS combination in ONE
+        // guarded 0x0450 SET, only for recorder-editable sources 0/1.
+        // No automatic retry, no clock carry, no frame/flag/source mutation.
+        val valid = operatorIdle && source in setOf(0, 1) && changedCounter &&
+            hour in 0..23 && minute in 0..59 && second in 0..59 &&
+            targetHour in 0..23 && targetMinute in 0..59 && targetSecond in 0..59 &&
+            frame in 0..59 && flag in 0..1
+        val owner = gatt
+        val eligible = valid && owner != null &&
+            source !in b48293FailedCounterSourcesThisConnection &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            !b4828CounterAttemptedThisConnection && b4828CounterSetPending == null &&
+            !b4827CounterAttemptedThisConnection && b4827CounterSetPending == null &&
+            b48242SourceSetPending == null && b4810DateSetPending == null &&
+            b4817FormatSetPending == null && packetLinkProcessEnabled &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
+            packetLink18Primed && !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB4828", "COUNTER_EDIT_BLOCKED valid=$valid " +
+                "attempted=$b4828CounterAttemptedThisConnection state=${packetLink18.state()} NO_TX=true")
+            return false
+        }
+        b4828CounterAttemptedThisConnection = true
+        b4828CounterSetPending = B4828CounterReservation(
+            hour, minute, second, frame, flag, source,
+            targetHour, targetMinute, targetSecond,
+            owner, android.os.SystemClock.elapsedRealtime())
+        android.util.Log.i("AtomRemoteB4828", "COUNTER_EDIT_RESERVED cmd=0x0450 " +
+            "before=$hour:$minute:$second:$frame target=$targetHour:$targetMinute:$targetSecond:$frame " +
+            "source=$source NO_TX_YET=true noAutoRetry=true")
+        appendEvent("B4828 COUNTER_EDIT_RESERVED source=$source NO_TX_YET=true")
+        return true
+    }
+
+    // B48.35: firmware field mapping from Mac Contents binary and device RX:
+    // TimecodeMsg f5 = drop_frame; TimecodeSourceMsg f4 = drop_frame_changeable.
+    // Reuse known 0x0450 six-field TimecodeSet shape, mutate ONLY f5.
+    // Experimental one-shot: hardware Drop Frame SET acceptance not yet verified.
+    private data class B4835DropFrameReservation(
+        val hour: Int, val minute: Int, val second: Int, val frame: Int,
+        val beforeFlag: Int, val targetFlag: Int, val source: Int,
+        val owner: BluetoothGatt, val acceptedAtMs: Long
+    )
+    private var b4835DropFramePending: B4835DropFrameReservation? = null
+    private var b4835DropFrameAttemptedThisConnection = false
+
+    // B48.37: Overlay SET is intentionally one-shot. Only a fresh typed
+    // Overlay GET can authorize the first manual write. No automatic retry.
+    private var b4837OverlayAttemptedThisConnection = false
+    private var b4839OverlayQueuedTarget: Int? = null
+    private var b4839OverlayQueuedAtMs: Long = 0L
+
+    // Read-only probe: UI awaits transport release after its verified GET.
+    // Same gate as the existing writer, minus its payload validation.
+    fun b4839OverlayTxIdle(): Boolean =
+        !b4837OverlayAttemptedThisConnection &&
+            gatt != null && _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !remoteBootstrapActive && pendingRemotePacket == null &&
+            !operationInFlight && pendingOps.isEmpty()
+
+    // One-shot re-arm only after a NEW target-matching recorder GET.
+    // This method never transmits and never unlocks an uncertain write.
+    fun b4839RearmOverlayAfterGet(observed: Int, readAtMs: Long): Boolean {
+        val granted = b4837OverlayAttemptedThisConnection && observed in 0..1 &&
+            b4839OverlayQueuedTarget == observed && readAtMs > b4839OverlayQueuedAtMs &&
+            b4839OverlayQueuedAtMs > 0L
+        android.util.Log.i("AtomRemoteB4839", "OVERLAY_REARM_GET observed=$observed queued=$b4839OverlayQueuedTarget fresh=${readAtMs > b4839OverlayQueuedAtMs} granted=$granted NO_TX=true")
+        if (granted) {
+            b4837OverlayAttemptedThisConnection = false
+            b4839OverlayQueuedTarget = null
+            b4839OverlayQueuedAtMs = 0L
+        }
+        return granted
+    }
+
+
+    // B48190: independent, process-scoped one-shot pilot.
+    private var b48190CoolingPilotUsed = false
+
+
+    // B481901: Power-only admission check. No transmission.
+    fun b481901CoolingReady(): Boolean =
+        !b48190CoolingPilotUsed &&
+        gatt != null &&
+        _tcsPairingState.value.acceptWritten &&
+        _tcsRemoteState.value.available &&
+        packetLink18Primed &&
+        !remoteBootstrapActive &&
+        !inputCollectorRunning &&
+        !inputExtendedRunning &&
+        pendingRemotePacket == null &&
+        !operationInFlight &&
+        pendingOps.isEmpty() &&
+        packetLink18.peerCredit()
+
+
+    // B481902: independent Cooling UI transaction.
+    private var b481902CoolingActive = false
+
+    suspend fun b481902ApplyCooling(
+        expectedBefore: Int,
+        target: Int
+    ): Int? = kotlinx.coroutines.withContext(
+        kotlinx.coroutines.Dispatchers.Main.immediate
+    ) {
+        if (
+            expectedBefore !in 0..2 ||
+            target !in 0..2 ||
+            expectedBefore == target ||
+            b481902CoolingActive ||
+            b48190CoolingPilotUsed
+        ) return@withContext null
+
+        val connection = gatt ?: return@withContext null
+
+        fun linkedNow(): Boolean =
+            gatt === connection &&
+            _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available &&
+            packetLink18Primed
+
+        fun idleNow(): Boolean =
+            linkedNow() &&
+            !remoteBootstrapActive &&
+            !inputCollectorRunning &&
+            !inputExtendedRunning &&
+            pendingRemotePacket == null &&
+            !operationInFlight &&
+            pendingOps.isEmpty() &&
+            packetLink18.peerCredit()
+
+        suspend fun awaitIdle(): Boolean {
+            val start = android.os.SystemClock.elapsedRealtime()
+
+            while (
+                android.os.SystemClock.elapsedRealtime() -
+                    start < 5000L
+            ) {
+                if (!linkedNow()) return false
+                if (idleNow()) return true
+                kotlinx.coroutines.delay(5L)
+            }
+
+            return false
+        }
+
+        fun delta(before: List<String>): List<String> {
+            val after = events.value
+
+            if (before.isEmpty()) return emptyList()
+
+            for (n in minOf(before.size, after.size) downTo 1) {
+                if (before.takeLast(n) == after.take(n))
+                    return after.drop(n)
+            }
+
+            return emptyList()
+        }
+
+        suspend fun readCooling(): Int? {
+            if (!awaitIdle()) return null
+
+            val before = events.value.toList()
+
+            if (before.isEmpty()) return null
+
+            if (!b12RequestMappedSettingsGetOnce(0x04C9))
+                return null
+
+            val rx = Regex(
+                """REMOTE PAYLOAD local=true packetId=\d+ payloadLen=2 messageType=33990 data=080([012])\b"""
+            )
+
+            repeat(40) {
+                kotlinx.coroutines.delay(100L)
+
+                if (!linkedNow()) return null
+
+                val fresh = delta(before)
+
+                val delivered = fresh.any {
+                    it.contains(
+                        "TRANSPORT DELIVERED label=B12.B48188CCoolingGetCandidate"
+                    )
+                }
+
+                val values = fresh.mapNotNull {
+                    rx.find(it)?.groupValues?.get(1)?.toIntOrNull()
+                }
+
+                if (delivered && values.size == 1)
+                    return values.single()
+            }
+
+            return null
+        }
+
+        b481902CoolingActive = true
+
+        try {
+            val before = readCooling()
+
+            android.util.Log.i(
+                "AtomRemoteB481902",
+                "PRE_GET expected=$expectedBefore actual=$before target=$target"
+            )
+
+            if (before != expectedBefore)
+                return@withContext null
+
+            if (!awaitIdle())
+                return@withContext null
+
+            if (!b481901CoolingReady())
+                return@withContext null
+
+            val setWindow = events.value.toList()
+
+            if (setWindow.isEmpty())
+                return@withContext null
+
+            // One SET only. Uncertain writes remain locked.
+            b48190CoolingPilotUsed = true
+
+            val queued =
+                enqueueOfficialRemoteCommandProtoExplicitVarint1(
+                    0x04CA,
+                    target,
+                    "settings-cooling-ui-set",
+                    "B481902 Cooling SET"
+                )
+
+            android.util.Log.i(
+                "AtomRemoteB481902",
+                "SET cmd=0x04CA target=$target queued=$queued"
+            )
+
+            if (!queued)
+                return@withContext null
+
+            var delivered = false
+
+            for (i in 1..40) {
+                kotlinx.coroutines.delay(100L)
+
+                if (!linkedNow())
+                    return@withContext null
+
+                if (delta(setWindow).any {
+                    it.contains(
+                        "TRANSPORT DELIVERED label=B481902 Cooling SET"
+                    )
+                }) {
+                    delivered = true
+                    break
+                }
+            }
+
+            if (!delivered) {
+                android.util.Log.i(
+                    "AtomRemoteB481902",
+                    "SET_TRANSPORT_UNCONFIRMED"
+                )
+                return@withContext null
+            }
+
+            kotlinx.coroutines.delay(1500L)
+
+            val actual = readCooling()
+            val matched = actual == target
+
+            android.util.Log.i(
+                "AtomRemoteB481902",
+                "POST_GET target=$target actual=$actual matched=$matched"
+            )
+
+            if (matched && linkedNow()) {
+                // Rearm only after successful fresh target readback.
+                b48190CoolingPilotUsed = false
+                actual
+            } else {
+                null
+            }
+
+        } finally {
+            b481902CoolingActive = false
+        }
+    }
+
+
+    // B48191: isolated Turbo/Dim hardware validation.
+    // Cooling Mode implementation remains unchanged.
+
+    private data class B48191PowerProof(
+        val response: Int,
+        val rawOff: Int,
+        val rawOn: Int
+    )
+
+    private var b48191PowerConnection: Any? = null
+    private val b48191PowerSamples =
+        mutableMapOf<Int, MutableList<Pair<Int, Int>>>()
+
+    private val b48191PowerProofs =
+        mutableMapOf<Int, B48191PowerProof>()
+
+    private var b48191PowerWriteLocked = false
+
+    suspend fun b48191Power(
+        control: Int,
+        operation: Int,
+        expected: Int
+    ): Int? = kotlinx.coroutines.withContext(
+        kotlinx.coroutines.Dispatchers.Main.immediate
+    ) {
+        if (control !in 0..1 ||
+            b481902CoolingActive
+        ) return@withContext null
+
+        val connection = gatt ?: return@withContext null
+
+        if (b48191PowerConnection !== connection) {
+            b48191PowerConnection = connection
+            b48191PowerSamples.clear()
+            b48191PowerProofs.clear()
+            // B481931: frozen mappings for the hardware-tested recorder.
+            if (connection.device.address.equals(
+                    "00:80:E1:26:7D:2C", ignoreCase = true
+                )
+            ) {
+                b48191PowerProofs[0] = B48191PowerProof(0x84C4, 0, 1)
+                b48191PowerProofs[1] = B48191PowerProof(0x84C5, 0, 1)
+            }
+            b48191PowerWriteLocked = false
+        }
+
+        val get = if (control == 0) 0x04C5 else 0x04C7
+        val set = if (control == 0) 0x04C6 else 0x04C8
+        val name = if (control == 0) "Turbo" else "Dim"
+
+        fun log(message: String) {
+            android.util.Log.i(
+                "AtomRemoteB48191",
+                "$name $message"
+            )
+        }
+
+        fun linkedNow(): Boolean =
+            gatt === connection &&
+            _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available &&
+            packetLink18Primed
+
+        suspend fun awaitIdle(): Boolean {
+            val start = android.os.SystemClock.elapsedRealtime()
+
+            while (
+                android.os.SystemClock.elapsedRealtime() -
+                    start < 5000L
+            ) {
+                if (!linkedNow()) return false
+
+                if (
+                    !remoteBootstrapActive &&
+                    !inputCollectorRunning &&
+                    !inputExtendedRunning &&
+                    pendingRemotePacket == null &&
+                    !operationInFlight &&
+                    pendingOps.isEmpty() &&
+                    packetLink18.peerCredit()
+                ) return true
+
+                kotlinx.coroutines.delay(5L)
+            }
+
+            return false
+        }
+
+        fun delta(before: List<String>): List<String> {
+            val after = events.value
+
+            if (before.isEmpty()) return emptyList()
+
+            for (n in minOf(before.size, after.size) downTo 1) {
+                if (before.takeLast(n) == after.take(n))
+                    return after.drop(n)
+            }
+
+            return emptyList()
+        }
+
+        suspend fun readRaw(): Pair<Int, Int>? {
+            if (!awaitIdle()) return null
+
+            val before = events.value.toList()
+            if (before.isEmpty()) return null
+
+            if (!b12RequestMappedSettingsGetOnce(get)) {
+                log("GET_BLOCKED")
+                return null
+            }
+
+            val rx = Regex(
+                """REMOTE PAYLOAD local=true packetId=\d+ payloadLen=2 messageType=(\d+) data=080([01])\b"""
+            )
+
+            repeat(40) {
+                kotlinx.coroutines.delay(100L)
+
+                if (!linkedNow()) return null
+
+                val fresh = delta(before)
+
+                val delivered = fresh.any {
+                    it.contains(
+                        "TRANSPORT DELIVERED label=B12.B48191${name}Get"
+                    )
+                }
+
+                val values = fresh.mapNotNull {
+                    val m = rx.find(it) ?: return@mapNotNull null
+                    val type = m.groupValues[1].toIntOrNull()
+                        ?: return@mapNotNull null
+
+                    // Accept only nearby General typed responses.
+                    // Never reuse the verified Cooling response.
+                    val expectedResponse = if (control == 0) 0x84C4 else 0x84C5
+                    if (type != expectedResponse) return@mapNotNull null
+
+                    val raw = m.groupValues[2].toInt()
+
+                    type to raw
+                }
+
+                if (delivered && values.size == 1) {
+                    val result = values.single()
+
+                    log(
+                        "GET_RX response=0x" +
+                        result.first.toString(16) +
+                        " raw=080${result.second}"
+                    )
+
+                    return result
+                }
+            }
+
+            log("GET_NO_TYPED_RX")
+            return null
+        }
+
+        fun decode(
+            raw: Pair<Int, Int>?,
+            proof: B48191PowerProof
+        ): Int? {
+            if (raw == null ||
+                raw.first != proof.response
+            ) return null
+
+            return when (raw.second) {
+                proof.rawOff -> 0
+                proof.rawOn -> 1
+                else -> null
+            }
+        }
+
+        // Shared exclusion with Cooling transaction.
+        b481902CoolingActive = true
+
+        try {
+            when (operation) {
+
+                // Physical OFF / ON / OFF proof.
+                0 -> {
+                    val samples =
+                        b48191PowerSamples.getOrPut(control) {
+                            mutableListOf()
+                        }
+
+                    val stage = samples.size
+                    val required = if (stage == 1) 1 else 0
+
+                    if (stage >= 3 || expected != required)
+                        return@withContext null
+
+                    val sample = readRaw()
+                        ?: return@withContext null
+
+                    samples.add(sample)
+
+                    log(
+                        "PHYSICAL_SAMPLE stage=$stage " +
+                        "expected=$expected response=${sample.first} " +
+                        "raw=${sample.second}"
+                    )
+
+                    if (samples.size == 3) {
+                        val a = samples[0]
+                        val b = samples[1]
+                        val c = samples[2]
+
+                        val other =
+                            b48191PowerProofs[1 - control]
+
+                        if (
+                            a.first == b.first &&
+                            a.first == c.first &&
+                            a.second == c.second &&
+                            a.second != b.second &&
+                            other?.response != a.first
+                        ) {
+                            b48191PowerProofs[control] =
+                                B48191PowerProof(
+                                    a.first,
+                                    a.second,
+                                    b.second
+                                )
+
+                            log("GET_MAPPING_VERIFIED")
+                            return@withContext 3
+                        }
+
+                        samples.clear()
+                        log("GET_MAPPING_FAILED SET_LOCKED")
+                        return@withContext null
+                    }
+
+                    return@withContext samples.size
+                }
+
+                // Normal GET after physical mapping.
+                1 -> {
+                    val proof =
+                        b48191PowerProofs[control]
+                            ?: return@withContext null
+
+                    return@withContext decode(
+                        readRaw(),
+                        proof
+                    )
+                }
+
+                // Explicit SET and fresh verification.
+                2 -> {
+                    if (
+                        expected !in 0..1 ||
+                        b48191PowerWriteLocked
+                    ) return@withContext null
+
+                    val proof =
+                        b48191PowerProofs[control]
+                            ?: return@withContext null
+
+                    val before = decode(readRaw(), proof)
+                        ?: return@withContext null
+
+                    if (before == expected)
+                        return@withContext before
+
+                    if (!awaitIdle())
+                        return@withContext null
+
+                    val raw = if (expected == 0)
+                        proof.rawOff else proof.rawOn
+
+                    val window = events.value.toList()
+
+                    if (window.isEmpty())
+                        return@withContext null
+
+                    val label = "B48191 $name SET"
+
+                    b48191PowerWriteLocked = true
+
+                    val queued =
+                        enqueueOfficialRemoteCommandProtoExplicitVarint1(
+                            set,
+                            raw,
+                            "settings-b48191-power-set",
+                            label
+                        )
+
+                    log(
+                        "SET_CANDIDATE cmd=0x" +
+                        set.toString(16) +
+                        " raw=080$raw queued=$queued"
+                    )
+
+                    if (!queued)
+                        return@withContext null
+
+                    var delivered = false
+
+                    for (i in 1..40) {
+                        kotlinx.coroutines.delay(100L)
+
+                        if (!linkedNow())
+                            return@withContext null
+
+                        if (delta(window).any {
+                            it.contains(
+                                "TRANSPORT DELIVERED label=$label"
+                            )
+                        }) {
+                            delivered = true
+                            break
+                        }
+                    }
+
+                    if (!delivered)
+                        return@withContext null
+
+                    kotlinx.coroutines.delay(1500L)
+
+                    val actual = decode(readRaw(), proof)
+
+                    log(
+                        "POST_GET target=$expected " +
+                        "actual=$actual matched=${actual == expected}"
+                    )
+
+                    if (actual == expected && linkedNow()) {
+                        b48191PowerWriteLocked = false
+                        return@withContext actual
+                    }
+
+                    log("SET_UNCONFIRMED LOCKED")
+                    return@withContext null
+                }
+
+                else -> return@withContext null
+            }
+        } finally {
+            b481902CoolingActive = false
+        }
+    }
+
+    fun b48190CoolingMediumSetOnce(): Boolean {
+        if (
+            b481902CoolingActive ||
+            b48190CoolingPilotUsed ||
+            gatt == null ||
+            !_tcsPairingState.value.acceptWritten ||
+            !_tcsRemoteState.value.available ||
+            !packetLink18Primed ||
+            remoteBootstrapActive ||
+            pendingRemotePacket != null ||
+            operationInFlight ||
+            pendingOps.isNotEmpty() ||
+            !packetLink18.peerCredit()
+        ) {
+            android.util.Log.i(
+                "AtomRemoteB48190",
+                "COOLING_SET_BLOCKED NO_TX=true"
+            )
+            return false
+        }
+
+        b48190CoolingPilotUsed = true
+
+        val queued =
+            enqueueOfficialRemoteCommandProtoExplicitVarint1(
+                0x04CA,
+                2,
+                "settings-cooling-set-pilot",
+                "B48190 Cooling Medium"
+            )
+
+        android.util.Log.i(
+            "AtomRemoteB48190",
+            "COOLING_SET_CANDIDATE cmd=0x04CA raw=0802 queued=$queued"
+        )
+
         return queued
     }
 
-    /** B47.71 DateSet hardware PILOT, one-shot only. Static Mac cmd 0x04B8 and
-     * field-1 DateTimeMsg text serializer are known; recorder ACK / zone effect
-     * are UNPROVEN. UI must obtain fresh DateGet, physical +10 confirmation and
-     * explicit human confirmation. Never retry or declare queue admission success.
-     * Uses only existing official PacketLink function; transport is unchanged.
-     */
-    fun b4771SendDateSetPilot(utcLikeTarget: String, freshRawBaseline: String): Boolean {
-        val datePattern = java.time.format.DateTimeFormatter.ofPattern(
-            "uuuu-MM-dd HH:mm:ss", java.util.Locale.US
-        ).withResolverStyle(java.time.format.ResolverStyle.STRICT)
-        val requested = try { java.time.LocalDateTime.parse(utcLikeTarget, datePattern) }
-            catch (_: Exception) { null }
-        val original = try { java.time.LocalDateTime.parse(freshRawBaseline, datePattern) }
-            catch (_: Exception) { null }
-        val delta = if (requested != null && original != null)
-            kotlin.math.abs(java.time.Duration.between(original, requested).seconds)
-        else Long.MAX_VALUE
-        // B47.74 Date-only pilot: one calendar day, unchanged running clock
-        // within the fresh-read age bound. Never allow a time-only SET here.
-        val calendarDays = if (requested != null && original != null)
-            java.time.temporal.ChronoUnit.DAYS.between(original.toLocalDate(), requested.toLocalDate())
-        else 0L
-        val clockDrift = if (requested != null && original != null)
-            kotlin.math.abs(java.time.Duration.between(original, requested).seconds - calendarDays * 86400L)
-        else Long.MAX_VALUE
-        val dateOnlyBounded = kotlin.math.abs(calendarDays) == 1L && clockDrift <= 90L
-        val valid = requested != null && original != null && dateOnlyBounded && delta <= 86490L &&
-            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
-            packetLink18Primed && !remoteBootstrapActive && pendingRemotePacket == null &&
-            // B47.82: buffer only in official PacketLink READY, even when unrelated ATT is busy.
-            // The preexisting process tick retains exclusive write/read serialization.
-            packetLink18.state().toString() == "READY" && packetLink18.bufferedPacketSize() == 0 &&
-            packetLink18.peerCredit() && outputR21MtuBytes >= 61
-        if (!valid) {
-            android.util.Log.w("AtomRemoteB4771", "DATESET_BLOCKED dateOnlyBounded=$dateOnlyBounded dayShift=$calendarDays driftSeconds=$clockDrift deltaSeconds=$delta accept=${_tcsPairingState.value.acceptWritten} remote=${_tcsRemoteState.value.available} primed=$packetLink18Primed bootstrap=$remoteBootstrapActive packetPending=${pendingRemotePacket != null} opInFlight=$operationInFlight pendingOps=${pendingOps.size} plinkState=${packetLink18.state()} plinkBuffered=${packetLink18.bufferedPacketSize()} credit=${packetLink18.peerCredit()} mtu=$outputR21MtuBytes noTX=true")
+    fun b4837TryOverlaySetOnce(target: Int, before: Int): Boolean {
+        if (target !in 0..1 || before !in 0..1 || target == before) return false
+        if (b4837OverlayAttemptedThisConnection || !_tcsPairingState.value.acceptWritten ||
+            !_tcsRemoteState.value.available || !packetLink18Primed || remoteBootstrapActive ||
+            pendingRemotePacket != null || operationInFlight || pendingOps.isNotEmpty()) {
+            android.util.Log.i("AtomRemoteB4837", "OVERLAY_SET_BLOCKED target=$target before=$before " +
+                "oneShot=$b4837OverlayAttemptedThisConnection busy=${pendingRemotePacket != null || operationInFlight} NO_TX=true")
             return false
         }
-        val proto = byteArrayOf(0x0A, 0x13) + utcLikeTarget.toByteArray(Charsets.US_ASCII)
-        android.util.Log.i("AtomRemoteB4771", "DATE_ONLY_TX_INTENT cmd=0x04B8 candidate=${proto.toHex()} dayShift=$calendarDays driftSeconds=$clockDrift noAutoRetry=true")
-        val queued = enqueueOfficialRemoteCommandProtoPayload(
-            commandId = 0x04B8,
-            proto = proto,
-            purpose = "settings-b4771-datetime-one-shot",
-            label = "B4771.DateSetPilot",
-            local = true
+        val queued = enqueueOfficialRemoteCommandProtoBool1(
+            0x02C2, target == 1, "settings-general-overlay-set-pilot", "General Overlay OneShot"
         )
-        if (!queued && pendingRemotePacket?.label == "B4771.DateSetPilot") {
+        if (queued) {
+            b4837OverlayAttemptedThisConnection = true
+            b4839OverlayQueuedTarget = target
+            b4839OverlayQueuedAtMs = android.os.SystemClock.elapsedRealtime()
+        }
+        android.util.Log.i("AtomRemoteB4837", "OVERLAY_SET_QUEUE cmd=0x02C2 before=$before " +
+            "target=$target payload=08${if (target == 1) "01" else "00"} queued=$queued ACK_UNVERIFIED=true")
+        return queued
+    }
+
+    // B48.35.3: keep the unverified target for EACH source until fresh GET matches.
+    // A failed source cannot repeat its write just because another source worked.
+    private val b4836UnverifiedDropFrameBySource = mutableMapOf<Int, Int>()
+
+    // B48.35.4: packetLinkOpQueued inside drivePacketLink18_8 is local;
+    // re-arm must use a class-scope, read-only queued ATT operation check.
+    // Fail closed on concurrent changes to the queue, just like the tick.
+    private fun b4836PacketLinkOpQueued(): Boolean = try {
+        pendingOps.any { op ->
+            (op as? PendingOp.Read)?.purpose == PLINK18_READ_PURPOSE ||
+                (op as? PendingOp.WriteCharacteristic)?.purpose == PLINK18_WRITE_PURPOSE
+        }
+    } catch (_: ConcurrentModificationException) {
+        true
+    }
+
+    // Read-only authorization. UI calls this ONLY after a complete, fresh
+    // Source GET 0x844D + Timecode GET 0x844E that agree on source and flag.
+    @SuppressLint("MissingPermission")
+    fun b4836RearmDropFrameAfterVerifiedGet(source: Int, observedFlag: Int, freshAtMs: Long): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val age = now - freshAtMs
+        val outstanding = b4836UnverifiedDropFrameBySource[source]
+        val valid = source in setOf(0, 1) && observedFlag in 0..1 &&
+            age in 0L..5000L && gatt != null &&
+            android.os.Looper.myLooper() == mainHandler.looper
+        // Readback authorization is NOT a TX. PacketLink can be READING or
+        // WRITING during ordinary GET polling even after the recorder has
+        // confirmed the previously requested flag. Do not latch the UI on a
+        // momentary READY snapshot. The actual next SET still runs ONLY in
+        // b4835AdmitDropFrameInsideTick(), with its existing READY, credit,
+        // owner, and command-serialization guards.
+        val idle = b4835DropFramePending == null && !operationInFlight &&
+            !b4836PacketLinkOpQueued() && pendingRemotePacket == null &&
+            packetLink18.bufferedPacketSize() == 0 &&
+            packetLink18.state().toString() == "READY" &&
+            !remoteBootstrapActive
+        val eligible = valid && b4835DropFramePending == null &&
+            (outstanding == null || outstanding == observedFlag)
+        if (eligible) {
+            if (outstanding == observedFlag) b4836UnverifiedDropFrameBySource.remove(source)
+            b4835DropFrameAttemptedThisConnection = false
+        }
+        android.util.Log.i("AtomRemoteB4836", "DROP_FRAME_REARM " +
+            "source=$source observed=$observedFlag pending=${outstanding ?: -1} " +
+            "fresh=$valid transportIdle=$idle granted=$eligible noTX=true")
+        return eligible
+    }
+
+    private fun b4835CancelDropFrame(reason: String) {
+        val pending = b4835DropFramePending ?: return
+        b4835DropFramePending = null
+        // This reservation never left the queue, so do not retain a false TX lock.
+        // Future SET still needs a fresh dual GET and explicit operator Apply.
+        b4836UnverifiedDropFrameBySource.remove(pending.source)
+        b4835DropFrameAttemptedThisConnection = false
+        android.util.Log.w("AtomRemoteB4835", "DROP_FRAME_RESERVATION_CANCEL " +
+            "reason=$reason source=${pending.source} NO_TX=true")
+    }
+
+    private fun b4835AdmitDropFrameInsideTick() {
+        val p = b4835DropFramePending ?: return
+        val age = android.os.SystemClock.elapsedRealtime() - p.acceptedAtMs
+        if (age !in 0L..8000L) { b4835CancelDropFrame("timeout_8000ms"); return }
+        if (gatt !== p.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61) {
+            b4835CancelDropFrame("connection_or_bootstrap_changed"); return
+        }
+        // No new BLE path: use the serialized 10ms PacketLink tick ONLY.
+        if (b48334OffsetPending != null || b48242SourceSetPending != null ||
+            b4827CounterSetPending != null || b4828CounterSetPending != null ||
+            b4810DateSetPending != null || b4817FormatSetPending != null ||
+            pendingRemotePacket != null || packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b4835DropFramePending = null // consume before attempt; never retransmit
+        val proto = byteArrayOf(
+            0x08, p.hour.toByte(), 0x10, p.minute.toByte(),
+            0x18, p.second.toByte(), 0x20, p.frame.toByte(),
+            0x28, p.targetFlag.toByte(), 0x30, p.source.toByte())
+        val label = "B4835.TimecodeDropFrameSet"
+        android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_SET_TICK cmd=0x0450 " +
+            "source=${p.source} before=${p.beforeFlag} target=${p.targetFlag} " +
+            "proto=${proto.toHex()} ageMs=$age oneShot=true ack=UNVERIFIED")
+        val queued = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x0450, proto = proto,
+            purpose = "settings-b4835-timecode-drop-frame-single-pilot",
+            label = label, local = true)
+        if (!queued && pendingRemotePacket?.label == label) {
             pendingRemotePacket = null
             pendingRemoteFrameWritten = false
         }
-        android.util.Log.i("AtomRemoteB4782", "DATE_BUFFER_RESULT accepted=$queued attInFlight=$operationInFlight packetLink=${packetLink18.state()} buffered=${packetLink18.bufferedPacketSize()} ack=UNVERIFIED postGet=REQUIRED")
-        android.util.Log.i("AtomRemoteB4771", "DATESET_QUEUE_RESULT queued=$queued ack=UNVERIFIED physical=UNVERIFIED postGet=REQUIRED retry=false")
-        return queued
+        if (!queued) {
+            // enqueue returned false: no SET admitted; clear only this no-TX ticket.
+            b4836UnverifiedDropFrameBySource.remove(p.source)
+            b4835DropFrameAttemptedThisConnection = false
+        }
+        android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_BUFFER_RESULT " +
+            "queued=$queued source=${p.source} target=${p.targetFlag} " +
+            "oneShot=true ack=UNVERIFIED noAutoRetry=true")
+        appendEvent("B4835 DROP_FRAME_BUFFER_RESULT queued=$queued target=${p.targetFlag}")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun b4835ReserveDropFrameOneShot(
+        hour: Int, minute: Int, second: Int, frame: Int,
+        beforeFlag: Int, targetFlag: Int, source: Int
+    ): Boolean {
+        val valid = source in setOf(0, 1) &&
+            hour in 0..23 && minute in 0..59 && second in 0..59 &&
+            frame in 0..59 && beforeFlag in 0..1 && targetFlag in 0..1 &&
+            beforeFlag != targetFlag
+        val owner = gatt
+        val eligible = valid && owner != null &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            !b4835DropFrameAttemptedThisConnection &&
+            !b4836UnverifiedDropFrameBySource.containsKey(source) &&
+            b4835DropFramePending == null &&
+            b4828CounterSetPending == null && b4827CounterSetPending == null &&
+            b48334OffsetPending == null && b48242SourceSetPending == null &&
+            b4810DateSetPending == null && b4817FormatSetPending == null &&
+            packetLinkProcessEnabled && _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB4835", "DROP_FRAME_SET_BLOCKED " +
+                "source=$source valid=$valid attempted=$b4835DropFrameAttemptedThisConnection " +
+                "NO_TX=true")
+            return false
+        }
+        b4835DropFrameAttemptedThisConnection = true
+        b4836UnverifiedDropFrameBySource[source] = targetFlag
+        b4835DropFramePending = B4835DropFrameReservation(
+            hour, minute, second, frame, beforeFlag, targetFlag, source,
+            owner, android.os.SystemClock.elapsedRealtime())
+        android.util.Log.i("AtomRemoteB4835", "DROP_FRAME_SET_RESERVED cmd=0x0450 " +
+            "source=$source before=$beforeFlag target=$targetFlag NO_TX_YET=true")
+        return true
+    }
+
+    /** B48.10: this request is a LOCAL admission reservation, NOT a write or ACK.
+     *  It is consumed by the preexisting PacketLink process tick with its ordinary
+     *  serialization, no extra BLE operation, no command retry, no TX bypass.
+     *  At most one operator-initiated attempt per connected GATT identity.
+     */
+    private data class B4810PendingDateSet(
+        val target: String,
+        val baseline: String,
+        val enqueuedMs: Long,
+        val owner: BluetoothGatt
+    )
+    private var b4810DateSetPending: B4810PendingDateSet? = null
+    private var b4810DateSetAttemptedThisConnection: Boolean = false
+    // B48.19F.2: Clock writes are admitted one at a time, NOT permanently
+    // locked after the first Date or Time Apply. The former one-shot gate may
+    // only be re-armed following a MATCHING, NEW typed 0x84B5 GET. The UI is
+    // responsible for sourcing typed GET (no phone-only or cached value).
+    // A buffered packet alone is NEVER considered an ACK.
+    private var b4819f2LastBufferedClockTarget: String? = null
+    private var b4819f2LastBufferedClockAtMs: Long? = null
+    private var b4819f2LastBufferedClockOwner: BluetoothGatt? = null
+    private var b4819f2CombinedPending: Boolean = false
+    // Keep independent FORMAT pilot blocked if any CLOCK SET was attempted.
+    private var b4819f2ClockEverAttempted: Boolean = false
+
+    private fun b4819f2MatchesClockReadback(
+        target: String, rawGet: String, sentAtMs: Long, rxAtMs: Long,
+        offsetSeconds: Long
+    ): Boolean {
+        if (offsetSeconds != 18000L || sentAtMs <= 0L ||
+            rxAtMs < sentAtMs || rxAtMs - sentAtMs > 60000L) return false
+        val formatter = java.time.format.DateTimeFormatter.ofPattern(
+            "uuuu-MM-dd HH:mm:ss", java.util.Locale.US
+        ).withResolverStyle(java.time.format.ResolverStyle.STRICT)
+        val desired = runCatching { java.time.LocalDateTime.parse(target, formatter) }.getOrNull()
+            ?: return false
+        val observed = runCatching { java.time.LocalDateTime.parse(rawGet, formatter) }.getOrNull()
+            ?: return false
+        // Actual 0x84B5 raw clock is UTC-like for calibrated +05:00 SET.
+        val expected = desired.minusSeconds(offsetSeconds)
+            .plusSeconds((rxAtMs - sentAtMs) / 1000L)
+        return kotlin.math.abs(java.time.Duration.between(expected, observed).seconds) <= 8L
+    }
+
+    /** Called only on a fresh typed Date GET after user-initiated Date/Time Apply.
+     * Returns true when the prior write is independently confirmed by new GET,
+     * and a distinct future user tap may initiate the next SET. NO TX here.
+     */
+    fun b4819f2RearmClockAfterReadback(
+        expectedTarget: String, typedRawGet: String,
+        requestedAtMs: Long, typedGetAtMs: Long, offsetSeconds: Long
+    ): Boolean {
+        val owner = gatt
+        val bufferedAt = b4819f2LastBufferedClockAtMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        val ready = android.os.Looper.myLooper() == mainHandler.looper &&
+            owner != null && owner === b4819f2LastBufferedClockOwner &&
+            b4810DateSetAttemptedThisConnection && b4810DateSetPending == null &&
+            b4817FormatSetPending == null && b4819f2LastBufferedClockTarget == expectedTarget &&
+            bufferedAt != null && typedGetAtMs > bufferedAt &&
+            typedGetAtMs <= now && now - typedGetAtMs <= 15000L &&
+            pendingRemotePacket?.label != "B4810.DateSetTickPilot" &&
+            // Re-arm records GET proof only. Next actual SET still runs all
+            // original READY, pairing, MTU, ATT and PacketLink admission gates.
+            b4819f2MatchesClockReadback(expectedTarget, typedRawGet,
+                requestedAtMs, typedGetAtMs, offsetSeconds)
+        if (!ready) {
+            android.util.Log.i("AtomRemoteB4819F2",
+                "CLOCK_REARM_BLOCKED buffered=${bufferedAt != null} " +
+                "pending=${b4810DateSetPending != null} " +
+                "matchTarget=${b4819f2LastBufferedClockTarget == expectedTarget} " +
+                "rxAfterBuffer=${bufferedAt != null && typedGetAtMs > bufferedAt} noTX=true")
+            return false
+        }
+        b4810DateSetAttemptedThisConnection = false
+        b4819f2LastBufferedClockTarget = null
+        b4819f2LastBufferedClockAtMs = null
+        b4819f2LastBufferedClockOwner = null
+        android.util.Log.i("AtomRemoteB4819F2",
+            "CLOCK_REARM_PASS matchedFreshTypedGet=true nextManualApply=true " +
+            "noAutoTx=true ack=UNVERIFIED")
+        appendEvent("B4819F2 CLOCK_REARM_PASS matchedFreshTypedGet=true noAutoTx=true")
+        return true
+    }
+
+    // B48.17: exactly one FORMAT SET candidate per BluetoothGatt identity.
+    // Mac x86_64 static constructor at 0x100080750: command 0x04B6, fields (Int, Bool).
+    // Firmware ACK and exact wire serializer are not hardware-confirmed.
+    private data class B4817PendingFormatSet(
+        val dateOrder: Int,
+        val timeFormat: Int,
+        val previousTimeFormat: Int,
+        val enqueuedMs: Long,
+        val owner: BluetoothGatt
+    )
+    private var b4817FormatSetPending: B4817PendingFormatSet? = null
+    private var b4817FormatSetAttemptedThisConnection = false
+
+    private fun b4817DiscardFormatSet(reason: String) {
+        if (b4817FormatSetPending == null) return
+        b4817FormatSetPending = null
+        android.util.Log.w("AtomRemoteB4817",
+            "FORMAT_SET_CANCEL reason=$reason noTX=true noAutoRetry=true")
+    }
+
+    // Admit inside the same main-thread PacketLink tick as the working DateSet.
+    // Never send directly from a READY UI hint, and never skip ATT serialization.
+    private fun b4817AdmitFormatSetInsideTick() {
+        val request = b4817FormatSetPending ?: return
+        val age = android.os.SystemClock.elapsedRealtime() - request.enqueuedMs
+        if (age !in 0L..4000L) {
+            b4817DiscardFormatSet("expired_4000ms")
+            return
+        }
+        if (gatt !== request.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61 ||
+            b4810DateSetPending != null) {
+            b4817DiscardFormatSet("transport_changed_or_clock_pending")
+            return
+        }
+        if (pendingRemotePacket != null || packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b4817FormatSetPending = null // consume first; no retry even if buffer rejects
+        // DateTimeFormatMsg candidate: preserve verified recorder f1 date order,
+        // toggle only f2 time display format (0=24H, 1=12H).
+        // B48.17B: SwiftProtobuf proto3 default-scalar zero omission hypothesis.
+        // Not a Mac wire capture; one-shot/physical verification remains mandatory.
+        val proto = (if (request.dateOrder == 0) byteArrayOf() else byteArrayOf(0x08, request.dateOrder.toByte())) +
+            (if (request.timeFormat == 0) byteArrayOf() else byteArrayOf(0x10, request.timeFormat.toByte()))
+        android.util.Log.i("AtomRemoteB4817B",
+            "FORMAT_PROTO3_ZERO_OMISSION f1=${request.dateOrder} f2=${request.timeFormat} " +
+                "payloadLen=${proto.size} raw=${proto.toHex()} ack=UNVERIFIED")
+        android.util.Log.i("AtomRemoteB4817",
+            "FORMAT_SET_TICK cmd=0x04B6 candidate=${proto.toHex()} " +
+                "f1Preserved=${request.dateOrder} beforeF2=${request.previousTimeFormat} " +
+                "targetF2=${request.timeFormat} ageMs=$age ACK=UNVERIFIED")
+        val buffered = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x04B6,
+            proto = proto,
+            purpose = "settings-b4817-format-one-shot",
+            label = "B4817.FormatSetPilot",
+            local = true
+        )
+        if (!buffered && pendingRemotePacket?.label == "B4817.FormatSetPilot") {
+            pendingRemotePacket = null
+            pendingRemoteFrameWritten = false
+        }
+        android.util.Log.i("AtomRemoteB4817",
+            "FORMAT_SET_BUFFER_RESULT buffered=$buffered ack=UNVERIFIED " +
+                "postFormatGet=REQUIRED physical=REQUIRED noAutoRetry=true")
+        appendEvent("B4817 FORMAT_SET_BUFFER_RESULT buffered=$buffered ack=UNVERIFIED")
+    }
+
+    /** One operator-confirmed experimental FORMAT SET attempt.
+     * Return true means local reservation only, NOT TX or recorder ACK.
+     * Fresh FORMAT GET and physical screen validation are enforced by Settings UI.
+     */
+    fun b4817RequestFormatSetOnce(dateOrder: Int, observedTimeFormat: Int, targetTimeFormat: Int): Boolean {
+        val owner = gatt
+        val valid = dateOrder in 0..2 && observedTimeFormat in 0..1 &&
+            targetTimeFormat in 0..1 && observedTimeFormat != targetTimeFormat
+        val eligible = valid && android.os.Looper.myLooper() == mainHandler.looper &&
+            owner != null && !b4817FormatSetAttemptedThisConnection &&
+            b4817FormatSetPending == null && !b4810DateSetAttemptedThisConnection &&
+            !b4819f2ClockEverAttempted &&
+            b4810DateSetPending == null && packetLinkProcessEnabled &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
+            packetLink18Primed && !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB4817",
+                "FORMAT_SET_REQUEST_BLOCKED valid=$valid dateOrder=$dateOrder " +
+                    "before=$observedTimeFormat target=$targetTimeFormat " +
+                    "formatAttempted=$b4817FormatSetAttemptedThisConnection " +
+                    "clockAttempted=$b4810DateSetAttemptedThisConnection " +
+                    "plinkState=${packetLink18.state()} noTX=true")
+            return false
+        }
+        b4817FormatSetAttemptedThisConnection = true
+        b4817FormatSetPending = B4817PendingFormatSet(
+            dateOrder, targetTimeFormat, observedTimeFormat,
+            android.os.SystemClock.elapsedRealtime(), owner)
+        android.util.Log.i("AtomRemoteB4817",
+            "FORMAT_SET_REQUEST_RESERVED cmd=0x04B6 preserveF1=$dateOrder " +
+                "beforeF2=$observedTimeFormat targetF2=$targetTimeFormat " +
+                "atomicTick=true noTXyet=true ack=UNVERIFIED")
+        return true
+    }
+
+    private fun b4810DiscardDateSet(reason: String) {
+        if (b4810DateSetPending == null) return
+        b4810DateSetPending = null
+        b4819f2CombinedPending = false
+        android.util.Log.w("AtomRemoteB4810",
+            "DATE_ATOMIC_CANCEL reason=$reason noTX=true noAutoRetry=true")
+        appendEvent("B4810 DATE_ATOMIC_CANCEL reason=$reason noTX=true")
+    }
+
+    // Consumed only inside drivePacketLink18_8(), immediately before the
+    // official process() call. This is the real READY admission boundary.
+    private fun b4810AdmitDateSetInsideTick() {
+        val request = b4810DateSetPending ?: return
+        val age = android.os.SystemClock.elapsedRealtime() - request.enqueuedMs
+        if (age !in 0L..4000L) {
+            b4810DiscardDateSet("timeout_4000ms")
+            return
+        }
+        if (gatt !== request.owner || !packetLinkProcessEnabled ||
+            !_tcsPairingState.value.acceptWritten || !_tcsRemoteState.value.available ||
+            !packetLink18Primed || remoteBootstrapActive || outputR21MtuBytes < 61) {
+            b4810DiscardDateSet("peer_changed_or_transport_unready")
+            return
+        }
+        // No stale UI READY-event hint. No GATT direct writes. The existing
+        // PacketLink process tick and pending ATT serialization remain authoritative.
+        if (pendingRemotePacket != null ||
+            packetLink18.state().toString() != "READY" ||
+            packetLink18.bufferedPacketSize() != 0 || !packetLink18.peerCredit()) return
+        b4810DateSetPending = null // consume first, even if buffering fails
+        val proto = byteArrayOf(0x0A, 0x13) + request.target.toByteArray(Charsets.US_ASCII)
+        android.util.Log.i("AtomRemoteB4810",
+            "DATE_ATOMIC_READY_ATTEMPT cmd=0x04B8 candidate=${proto.toHex()} " +
+                "tickReady=true ageMs=$age oneShot=true ack=UNVERIFIED")
+        val accepted = enqueueOfficialRemoteCommandProtoPayload(
+            commandId = 0x04B8,
+            proto = proto,
+            purpose = "settings-b4810-date-tick-one-shot",
+            label = "B4810.DateSetTickPilot",
+            local = true
+        )
+        if (accepted && b4819f2CombinedPending) {
+            b4819f2LastBufferedClockTarget = request.target
+            b4819f2LastBufferedClockAtMs = android.os.SystemClock.elapsedRealtime()
+            b4819f2LastBufferedClockOwner = request.owner
+        }
+        b4819f2CombinedPending = false
+        if (!accepted && pendingRemotePacket?.label == "B4810.DateSetTickPilot") {
+            pendingRemotePacket = null
+            pendingRemoteFrameWritten = false
+        }
+        android.util.Log.i("AtomRemoteB4810",
+            "DATE_ATOMIC_BUFFER_RESULT buffered=$accepted ack=UNVERIFIED " +
+                "physical=UNVERIFIED postGet=REQUIRED noRetry=true")
+        appendEvent("B4810 DATE_ATOMIC_BUFFER_RESULT buffered=$accepted ack=UNVERIFIED")
+    }
+
+    /** B48.10 Date-only one-shot experimental SET pilot.
+     *  A true return means pending REQUEST accepted, NOT TX or recorder ACK.
+     *  Actual one-time PacketLink buffer admission happens in the GATT main tick.
+     *  No arbitrary month/year/time edits are transmittable.
+     */
+    fun b4771SendDateSetPilot(utcLikeTarget: String, freshRawBaseline: String): Boolean {
+        val parser = java.time.format.DateTimeFormatter.ofPattern(
+            "uuuu-MM-dd HH:mm:ss", java.util.Locale.US
+        ).withResolverStyle(java.time.format.ResolverStyle.STRICT)
+        val requested = try { java.time.LocalDateTime.parse(utcLikeTarget, parser) }
+            catch (_: Exception) { null }
+        val original = try { java.time.LocalDateTime.parse(freshRawBaseline, parser) }
+            catch (_: Exception) { null }
+        val calendarDays = if (requested != null && original != null)
+            java.time.temporal.ChronoUnit.DAYS.between(original.toLocalDate(), requested.toLocalDate())
+        else 0L
+        val deltaSigned = if (requested != null && original != null)
+            java.time.Duration.between(original, requested).seconds
+        else Long.MAX_VALUE
+        val drift = if (deltaSigned != Long.MAX_VALUE)
+            kotlin.math.abs(deltaSigned - calendarDays * 86400L)
+        else Long.MAX_VALUE
+        val dateOnlyBounded = kotlin.math.abs(calendarDays) == 1L &&
+            drift <= 90L && kotlin.math.abs(deltaSigned) <= 86490L
+        val current = gatt
+        val eligible = dateOnlyBounded &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            current != null && !b4810DateSetAttemptedThisConnection &&
+            !b4817FormatSetAttemptedThisConnection &&
+            b4810DateSetPending == null && b4817FormatSetPending == null && packetLinkProcessEnabled &&
+            _tcsPairingState.value.acceptWritten &&
+            _tcsRemoteState.value.available && packetLink18Primed &&
+            !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || current == null) {
+            android.util.Log.w("AtomRemoteB4810",
+                "DATE_ATOMIC_REQUEST_BLOCKED bounded=$dateOnlyBounded dayShift=$calendarDays " +
+                    "driftSeconds=$drift attempted=$b4810DateSetAttemptedThisConnection " +
+                    "connected=${current != null} plinkState=${packetLink18.state()} " +
+                    "oneShot=true noTX=true")
+            return false
+        }
+        b4810DateSetAttemptedThisConnection = true
+        b4819f2CombinedPending = false
+        b4810DateSetPending = B4810PendingDateSet(
+            utcLikeTarget, freshRawBaseline, android.os.SystemClock.elapsedRealtime(), current)
+        android.util.Log.i("AtomRemoteB4810",
+            "DATE_ATOMIC_REQUEST_ACCEPTED target=$utcLikeTarget baseline=$freshRawBaseline " +
+                "deadlineMs=4000 tickOwned=true noTXYet=true senderCalls=1")
+        appendEvent("B4810 DATE_ATOMIC_REQUEST_ACCEPTED noTXYet=true")
+        return true
+    }
+
+    /** B48.11: An operator-triggered COMBINED date + time one-shot experiment.
+     * DateSet 0x04B8 carries one 19-char timestamp in protobuf field 1.
+     * This reserves the SAME B48.10 atomic GATT tick. It does NOT assert that
+     * the recorder interprets the candidate as UTC or acknowledges the change.
+     * The UI must verify a physical recorder-clock reference before calling.
+     * No auto retry, no direct BLE write, at most one attempt per connection.
+     */
+    fun b4811SendCombinedClockPilot(targetRaw: String, freshRawBaseline: String): Boolean {
+        val formatter = java.time.format.DateTimeFormatter.ofPattern(
+            "uuuu-MM-dd HH:mm:ss", java.util.Locale.US
+        ).withResolverStyle(java.time.format.ResolverStyle.STRICT)
+        val target = try { java.time.LocalDateTime.parse(targetRaw, formatter) }
+            catch (_: Exception) { null }
+        val baseline = try { java.time.LocalDateTime.parse(freshRawBaseline, formatter) }
+            catch (_: Exception) { null }
+        val delta = if (target != null && baseline != null)
+            java.time.Duration.between(baseline, target).seconds else Long.MAX_VALUE
+        // Limited experimental correction window. Month/year arbitrary edits cannot
+        // cause a remote write unless the actual full timestamp is within 48 hours.
+        val bounded = delta != Long.MAX_VALUE &&
+            kotlin.math.abs(delta) in 1L..(48L * 3600L)
+        val owner = gatt
+        val eligible = bounded &&
+            android.os.Looper.myLooper() == mainHandler.looper &&
+            owner != null && !b4810DateSetAttemptedThisConnection &&
+            !b4817FormatSetAttemptedThisConnection &&
+            b4810DateSetPending == null && b4817FormatSetPending == null && packetLinkProcessEnabled &&
+            _tcsPairingState.value.acceptWritten && _tcsRemoteState.value.available &&
+            packetLink18Primed && !remoteBootstrapActive && outputR21MtuBytes >= 61
+        if (!eligible || owner == null) {
+            android.util.Log.w("AtomRemoteB4811",
+                "COMBINED_REQUEST_BLOCKED bounded=$bounded deltaSec=$delta " +
+                    "attempted=$b4810DateSetAttemptedThisConnection " +
+                    "plinkState=${packetLink18.state()} noTX=true")
+            return false
+        }
+        b4810DateSetAttemptedThisConnection = true
+        b4819f2CombinedPending = true
+        b4819f2ClockEverAttempted = true
+        b4810DateSetPending = B4810PendingDateSet(
+            targetRaw, freshRawBaseline, android.os.SystemClock.elapsedRealtime(), owner)
+        android.util.Log.i("AtomRemoteB4811",
+            "COMBINED_REQUEST_RESERVED cmd=0x04B8 target=$targetRaw baseline=$freshRawBaseline " +
+                "deltaSec=$delta atomicTick=true noTXYet=true ack=UNVERIFIED")
+        appendEvent("B4811 COMBINED_REQUEST_RESERVED noTXYet=true ack=UNVERIFIED")
+        return true
     }
 
     fun b4761BuildDateSetPreviewNoTx(recorderTimestamp: String): String {
@@ -11959,7 +15969,45 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             true
         }
 
+        // B48.10: One-shot DateSet request expires even while ATT is occupied.
+        // Only the existing serialized PacketLink tick may buffer it when READY.
+        // Tick-level expiry; never wait indefinitely for READY or peer credit.
+        b4810DateSetPending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.enqueuedMs > 4000L)
+                b4810DiscardDateSet("timeout_4000ms")
+        }
+        b4817FormatSetPending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.enqueuedMs > 4000L)
+                b4817DiscardFormatSet("expired_4000ms")
+        }
+        b48242SourceSetPending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.acceptedAtMs > 8000L)
+                b48242DropSourceReservation("timeout_8000ms")
+        }
+        b4827CounterSetPending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.acceptedAtMs > 8000L)
+                b4827CancelCounter("timeout_8000ms")
+        }
+        b4828CounterSetPending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.acceptedAtMs > 8000L)
+                b4828CancelCounter("timeout_8000ms")
+        }
+        b48334OffsetPending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.acceptedAtMs > 8000L)
+                b48334CancelOffset("timeout_8000ms")
+        }
+        b4835DropFramePending?.let { pending ->
+            if (android.os.SystemClock.elapsedRealtime() - pending.acceptedAtMs > 8000L)
+                b4835CancelDropFrame("timeout_8000ms")
+        }
         if (operationInFlight || packetLinkOpQueued) return
+        b4810AdmitDateSetInsideTick()
+        b4817AdmitFormatSetInsideTick()
+        b48242AdmitSourceSetInsideTick()
+        b4827AdmitCounterInsideTick()
+        b4828AdmitCounterInsideTick()
+        b48334AdmitOffsetInsideTick()
+        b4835AdmitDropFrameInsideTick()
         val current = gatt ?: return
         val writeChar = current.getService(UUID.fromString(AIRGLU_SHOGUN_SERVICE_UUID))
             ?.getCharacteristic(UUID.fromString(TCS_PACKET_WRITE_UUID)) ?: return
@@ -12083,6 +16131,15 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         }
 
         val result = packetLink18.onReadSubpacket(value)
+        // B48.111: passive H.265 pilot PacketLink RX witness. Never mutates state or sends commands.
+        if (B48110H265PilotLedger.queued && (value.size > 1 || result.packet != null)) {
+            val candidate = result.packet
+            val typ = if (candidate != null && candidate.size >= 5)
+                (candidate[3].toInt() and 0xFF) or ((candidate[4].toInt() and 0xFF) shl 8) else -1
+            android.util.Log.i("B48111H265Wire", "RX packetType=$typ " +
+                "rawHex=${value.toHex().take(320)} assembled=${candidate?.toHex()?.take(320) ?: "none"} " +
+                "local=${result.packetLocal} frameLength=${value.size} needRead=${result.needAnotherRead}")
+        }
         // U04.68: Passive FileList-only INFO witness. No PacketLink/queue/control mutation.
         // OEM log filtering hides most AtomRemoteGatt DEBUG RX lines during live capture.
         if (_mediaSsdFileListState.value.pending) {
@@ -12437,6 +16494,8 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
                 (payloadLen == payload.size + 1 || payloadLen == payload.size + 2)
 
         if (declaredTotal != payload.size && !zoomBoxFrameLengthCompat) {
+            // B4847: diagnostic ONLY; strict malformed-frame rejection remains unchanged.
+            b4847ObserveTruncatedRecordPage(messageType, payload, payloadLen, local, packetId)
             // AUDIO R26.11.2: complete-body acceptance still uses the
             // existing strict demux. Never treat a partial Audio page as typed.
             if (local && normalizedHeaderMessageType == REMOTE_APP_POLLING_AUDIO_METERS_PAGE_GET) {
@@ -12492,6 +16551,14 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             lastError = null
         )
         appendEvent("TCS18.8 REMOTE PAYLOAD local=$local packetId=$packetId payloadLen=$payloadLen messageType=$messageType data=${body.toHex()}")
+        // B48.182 passive scalar discovery: log only exact field-1 enum/bool bodies.
+        // Not a typed Power GET. No TX, admission, routing or parser state is changed.
+        if (declaredTotal == payload.size && body.size == 2 &&
+            (body[0].toInt() and 0xFF) == 8 && (body[1].toInt() and 0xFF) in 0..2) {
+            Log.i("B48182Power", "SCALAR_RX opcode=0x${messageType.toString(16).uppercase()} " +
+                "packetId=$packetId local=$local owner=${pendingRemotePacket?.purpose ?: "none"} " +
+                "body=${body.toHex()} typedPower=false")
+        }
 
         // K011 passive raw RX window, no change to PacketLink handling or parser routing.
         val mediaK011AgeMs = android.os.SystemClock.elapsedRealtime() - mediaK011RxWindowAtMs
@@ -12546,6 +16613,15 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         // typed response to avoid treating unrelated PacketLink packets as GET.
         r2706MicOnRx(messageType, body, local, packetId)
         val pending = pendingRemotePacket
+        if (pending != null && pending.purpose.startsWith("input-set:") && local && packetId == pending.packetId) {
+            Log.i("B48150InputSet", "PILOT_RX_CANDIDATE purpose=${pending.purpose} cmd=0x${pending.commandId.toString(16)} type=0x${messageType.toString(16)} raw=${body.toHex()} local=$local packetId=$packetId ackMappingUnverified=true")
+            if (messageType == 0xFFFF || messageType == 0xFFFE) {
+                val pilot = pendingInputSetter
+                if (pilot != null && pending.purpose == "input-set:${pilot.key}:${pilot.desiredValue}") {
+                    pendingInputSetter = pilot.copy(rejected = true)
+                }
+            }
+        }
         if (pending?.purpose?.startsWith("r2672-micline-") == true) {
             android.util.Log.i("AtomRemoteAudioR2672",
                 "MICLINE_CANDIDATE_RX purpose=${pending.purpose} packetId=$packetId " +
@@ -12718,6 +16794,9 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         // PacketLink transport may clear pendingRemotePacket before the recorder's
         // typed getter payload arrives, so the collector owns a separate probe token.
         input06aCaptureBootstrapResponse(packetId, messageType, body)
+        b48102CapturePulldownListRx(messageType, body, local, packetId)
+        b4846CaptureCodecRx(messageType, body, local, packetId)
+        b48178RemainingRx(messageType, body, local, packetId)
         handleInputGranularPayload(messageType, body, local)
 
         // 20.04.0/20.04.1 MonitorModeGet typed readback.
@@ -13086,6 +17165,10 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             }
         }
 
+        if (pending?.purpose?.startsWith("remote-b48170-output-set:") == true) {
+            Log.i("B48170OutputSet", "RX_CANDIDATE purpose=${pending.purpose} type=0x${messageType.toString(16)} raw=${body.toHex()} local=$local")
+        }
+
         val correlatedStatePage = stateSyncPacketToPage[packetId]
         val isAppPollingPageType =
             normalizedMessageType in REMOTE_APP_POLLING_APPLICATION_STATE_GET..REMOTE_APP_POLLING_MONITOR_ASSIST_SUMMARY_GET
@@ -13095,6 +17178,9 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         if (isAppPollingPageType) {
             stateSyncPacketToPage.remove(packetId)
             captureAppPollingStatePage(normalizedMessageType, messageType, body, local)
+            if (local && messageType == 0x8644 && pending?.purpose == "remote-output-r20-output-page-local-get") {
+                b48170ObserveOutputPage(body)
+            }
         } else if (correlatedStatePage != null && normalizedMessageType == correlatedStatePage && !isRemoteRejectOrAck) {
             stateSyncPacketToPage.remove(packetId)
             appendEvent("TCS19.12.10.2 STATE CORRELATED VALID packetId=$packetId responseType=0x${messageType.toString(16)} page=0x${correlatedStatePage.toString(16)} bodyBytes=${body.size}")
@@ -14033,6 +18119,17 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             monitorModeReadbackSource = null
         }
 
+        // B48.131: official Mac log returns numeric 0x813B values that vary
+        // with codec settings. Units and Time/Space semantics are NOT proven.
+        // Passive observation ONLY. No new 0x013B request and no UI estimate.
+        if (messageType == 0x813B) {
+            val numeric = protoVarintField(body, 1)
+            android.util.Log.i("B48131RemainingRx", "PASSIVE_813B raw=${body.toHex()} " +
+                "field1=${numeric ?: -1} units=UNVERIFIED " +
+                "timeRemainingCandidate=true spaceRemainingUnmapped=true " +
+                "sendsCommands=false")
+        }
+
         if (pending?.purpose?.startsWith("remote-codec-profile-set:") == true ||
             pending?.purpose?.startsWith("remote-codec-profile-activate:") == true) {
             val parts = pending.purpose.split(':')
@@ -14041,39 +18138,260 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
             val activating = pending.purpose.startsWith("remote-codec-profile-activate:")
             val expectedType = if (activating) REMOTE_RECORD_CODEC_PROFILE_SET else REMOTE_RECORD_NON_REBOOT_CODEC_PROFILE_SET
             val normalizedType = messageType and 0x7FFF
-            val accepted = messageType == REMOTE_GENERIC_SUCCESS || normalizedType == expectedType
+            val typedResponse = normalizedType == expectedType
+            // B48.86: official macOS CmdResponseMsg.Code numeric enum:
+            // 0=CmdError, 1=CmdOkRebooting, 2=CmdOkNoReboot,
+            // 3=CmdOkDNxHDActivation, 4=CmdOkShuttingdown,
+            // 5=CmdOkRebootRequired. A matched opcode is NOT a success ACK.
+            val replyCode = if (typedResponse) protoVarintField(body, 1) else null
+            val replyName = when (replyCode) {
+                0 -> "CmdError"
+                1 -> "CmdOkRebooting"
+                2 -> "CmdOkNoReboot"
+                3 -> "CmdOkDNxHDActivation"
+                4 -> "CmdOkShuttingdown"
+                5 -> "CmdOkRebootRequired"
+                else -> "Unknown"
+            }
+            if (pending.label.startsWith("B48.129 FAMILY ")) {
+                android.util.Log.i("B48136FamilyAttempt", "SET_ACK " +
+                    "seq=$b48136FamilyAttemptSeq requested=$requestedCodec/$requestedBitDepth " +
+                    "response=0x${messageType.toString(16)} typed=$typedResponse " +
+                    "code=${replyCode ?: -1} name=$replyName raw=${body.toHex()} " +
+                    "local=$local packetId=$packetId")
+            }
+            if (pending.label.startsWith("B48.121 ") || pending.label.startsWith("B48.122 ") ||
+                pending.label.startsWith("B48.123 ") || pending.label.startsWith("B48.128 ") ||
+                pending.label.startsWith("B48.129 ")) {
+                android.util.Log.i("B48121CodecAck", "RX action=${pending.label} " +
+                    "response=0x${messageType.toString(16)} typed=$typedResponse " +
+                    "code=${replyCode ?: -1} name=$replyName body=${body.toHex()} " +
+                    "target=$requestedCodec/$requestedBitDepth packetId=$packetId local=$local")
+            }
+            if (pending.label == "B48.123 H265_PROFILE supervised") {
+                val sameTarget = requestedCodec != null && requestedBitDepth != null &&
+                    b48123H265LastTarget?.first == requestedCodec &&
+                    b48123H265LastTarget?.second == requestedBitDepth
+                b48123H265LastAck2 = sameTarget && typedResponse && replyCode == 2
+                android.util.Log.i("B48123H265Cycle", "ACK_VERDICT " +
+                    "typed=$typedResponse code=${replyCode ?: -1} " +
+                    "target=$requestedCodec/$requestedBitDepth " +
+                    "matchingPending=$sameTarget ack2=$b48123H265LastAck2 " +
+                    "requiresFreshCodecGet=true")
+            }
+            if (pending.label == "B48.110 H.265 MQ to HQ single pilot") {
+                android.util.Log.i("B48111H265Ack", "RX response=0x${messageType.toString(16)} " +
+                    "typed=$typedResponse code=${replyCode ?: -1} name=$replyName " +
+                    "body=${body.toHex()} requested=$requestedCodec/$requestedBitDepth " +
+                    "responsePacketId=$packetId local=$local")
+            }
             when {
-                accepted && requestedCodec != null && requestedBitDepth != null -> {
-                    // Setter response proves acceptance only. Recorder truth comes
-                    // from the 0x013A CodecProfileGet issued after transport clears.
-                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
-                        lastStatus = if (activating) {
-                            "${pending.label} accepted; waiting for recorder readback"
-                        } else {
-                            "${pending.label} accepted; confirming recorder codec"
-                        },
-                        lastError = null
-                    )
-                    appendEvent(
-                        "TCS19.11.9 CODEC ${if (activating) "RESTART SET" else "APPLY"} ACK " +
-                            "requested=$requestedCodec/$requestedBitDepth response=0x${messageType.toString(16).uppercase()} " +
-                            "hardwareStateNotUpdated=1"
-                    )
-                }
                 messageType == 0xFFFF || messageType == 0xFFFE -> {
                     _tcsRemoteState.value = _tcsRemoteState.value.copy(
                         lastStatus = "${pending.label} rejected by recorder",
-                        lastError = "Recorder returned RemoteApi 0x${messageType.toString(16).uppercase()} for ${pending.label}. The requested profile tuple was not confirmed."
+                        lastError = "Recorder returned RemoteApi 0x${messageType.toString(16).uppercase()} for ${pending.label}."
                     )
-                    appendEvent(
-                        "TCS19.11.9 CODEC ${if (activating) "RESTART SET" else "APPLY"} REJECT " +
-                            "requested=$requestedCodec/$requestedBitDepth response=0x${messageType.toString(16).uppercase()}"
+                    appendEvent("B4886 CODEC SET REJECT transportType=0x${messageType.toString(16).uppercase()} requested=$requestedCodec/$requestedBitDepth")
+                }
+                typedResponse && replyCode == 0 -> {
+                    if (pending.label.startsWith("B48.129 FAMILY ") &&
+                        requestedCodec != null && requestedBitDepth != null &&
+                        b48132FailedFamilyTarget == (requestedCodec to requestedBitDepth) &&
+                        b48121LastCodecTrialTarget == b48132FailedFamilyTarget) {
+                        b48132FailedFamilyAck0 = true
+                        b48132FailedFamilySource?.let { from ->
+                            b48133RejectedFromSource.getOrPut(from) { mutableSetOf() }
+                                .add(requestedCodec to requestedBitDepth)
+                            android.util.Log.i("B48133FamilyCandidates", "REJECTED_TARGET " +
+                                "from=$from target=$requestedCodec/$requestedBitDepth " +
+                                "nextManualTapMayChooseOtherAdvertisedProfile=true")
+                        }
+                        android.util.Log.i("B48132FamilyCycle", "CORRELATED_CMDERROR0 " +
+                            "failed=$b48132FailedFamilyTarget before=$b48132FailedFamilySource " +
+                            "requiresNewCompleteGet=true noAutomaticRetry=true")
+                    }
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec SET rejected: CmdError (0)",
+                        lastError = "Recorder returned CmdError (code 0) for ${pending.label}; codec not changed. Check physical activation and recording state."
                     )
+                    appendEvent("B4886 CODEC SET CMD_ERROR code=0 name=CmdError requested=$requestedCodec/$requestedBitDepth response=0x${messageType.toString(16).uppercase()} raw=${body.toHex()} accepted=false")
+                }
+                typedResponse && activating && replyCode == 1 -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec Family: CmdOkRebooting (1); wait for recorder restart and fresh GET",
+                        lastError = null
+                    )
+                    appendEvent("B48128 FAMILY_REBOOTING_ACK1 target=$requestedCodec/$requestedBitDepth " +
+                        "hardwareUnverified=true reconnectAndFreshGetRequired=true")
+                    android.util.Log.i("B48128FamilyAck", "ACK1_REBOOTING target=$requestedCodec/$requestedBitDepth")
+                }
+                typedResponse && activating && replyCode == 5 -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec Family: CmdOkRebootRequired (5); recorder restart required, " +
+                            "then fresh GET and physical verification",
+                        lastError = null
+                    )
+                    appendEvent("B48128 FAMILY_REBOOT_REQUIRED_ACK5 target=$requestedCodec/$requestedBitDepth " +
+                        "hardwareUnverified=true noAutomaticRestart=true")
+                    android.util.Log.i("B48128FamilyAck", "ACK5_REBOOT_REQUIRED target=$requestedCodec/$requestedBitDepth")
+                }
+                typedResponse && replyCode in 1..2 -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec response $replyName; await fresh RecordPage GET and physical verification",
+                        lastError = null
+                    )
+                    appendEvent("B4886 CODEC SET ACCEPTED_CODE_ONLY code=$replyCode name=$replyName requested=$requestedCodec/$requestedBitDepth raw=${body.toHex()} hardwareStateNotUpdated=1")
+                }
+                typedResponse && replyCode == 5 &&
+                    pending.label.startsWith("B48.129 FAMILY ") -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec Family: CmdOkRebootRequired (5); manual recorder restart, then reconnect and fresh GET",
+                        lastError = null
+                    )
+                    if (requestedCodec != null && requestedBitDepth != null &&
+                        b48121LastCodecTrialTarget == (requestedCodec to requestedBitDepth)) {
+                        b48130FamilyAck5Target = requestedCodec to requestedBitDepth
+                        b48130FamilyRestartSent = false
+                        _b48135FamilyRebootPending.value = b48130FamilyAck5Target
+                        _b48135FamilyRebootStage.value = "ACK5_READY"
+                        android.util.Log.i("B48130FamilyReboot", "ARMED_CORRELATED_ACK5 target=$b48130FamilyAck5Target")
+                        android.util.Log.i("B48135FamilyReboot", "NATIVE_ACK5_PENDING target=$b48130FamilyAck5Target " +
+                            "screenRemountRecovery=true")
+                    }
+                    appendEvent("B48129 FAMILY_ACK5_NEEDS_MANUAL_RESTART target=$requestedCodec/$requestedBitDepth " +
+                        "notPhysicalProof=true noAutoRestart=true noAutoRetry=true")
+                    android.util.Log.i("B48129FamilyAck", "ACK5_RESTART_REQUIRED target=$requestedCodec/$requestedBitDepth")
+                }
+                typedResponse && replyCode == 5 &&
+                    (pending.label.startsWith("B48.121 ") || pending.label.startsWith("B48.122 ")) -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec replied CmdOkRebootRequired (5). Reboot ONLY if recorder prompts; verify fresh GET and physical state.",
+                        lastError = null
+                    )
+                    appendEvent("B48121 CODEC_REBOOT_REQUIRED_ONLY code=5 " +
+                        "target=$requestedCodec/$requestedBitDepth hardwareUnverified=true")
+                }
+                // B48.138: DNxHD activation is distinct from error(0) and reboot(5).
+                // The recorder explicitly returned CmdOkDNxHDActivation(3).
+                // Offer ONLY a human-confirmed one-time 0x013A activation pilot;
+                // never treat code3 as a physical codec change or auto-reboot.
+                typedResponse && replyCode == 3 &&
+                    pending.label.startsWith("B48.129 FAMILY ") &&
+                    requestedCodec != null && requestedBitDepth != null &&
+                    b48121ActionFamily(requestedCodec) == b48121ActionFamily(7) -> {
+                    val candidate = requestedCodec to requestedBitDepth
+                    val correlated = b48121LastCodecTrialTarget == candidate
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec Family: CmdOkDNxHDActivation (3); DNxHD activation step requested. Confirm optional activation test; actual codec unchanged until GET.",
+                        lastError = null
+                    )
+                    // B48.139: real recorder evidence shows 0x013A after ACK3
+                    // also returns ACK3 and leaves H.265 unchanged. DNxHD
+                    // activation is a feature status, NOT reboot permission.
+                    // Do not keep an obsolete popup that blocks later Family taps.
+                    if (correlated) {
+                        b48130FamilyAck5Target = null
+                        b48130FamilyRestartSent = false
+                        _b48135FamilyRebootPending.value = null
+                        _b48135FamilyRebootStage.value = "IDLE"
+                    }
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "DNxHD activation response (ACK 3). No codec change confirmed. Feature activation may be required on this recorder; refresh GET and select another family as needed.",
+                        lastError = null
+                    )
+                    if (correlated) _b48178Activation.value = "DNxHD"
+                    android.util.Log.i("B48139FamilyActivation", "DNX_ACK3_NO_REBOOT " +
+                        "target=$candidate correlated=$correlated code=3 raw=${body.toHex()} " +
+                        "freshGetRequired=true nextManualFamilyAllowed=true")
+                    appendEvent("B48139 DNX_ACK3_INFO_ONLY target=$candidate " +
+                        "correlated=$correlated noRebootOnAck3=true rearmAfterGet=true")
+                }
+                // B48.139: RAW target 0x013F returned code 7 on the
+                // Shogun test recorder, without a new-family GET. Do not
+                // declare success or arm the ACK5-only reboot dialog.
+                typedResponse && replyCode == 7 &&
+                    pending.label.startsWith("B48.129 FAMILY ") -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "ProRes RAW special response (ACK 7). Codec unchanged until fresh GET; feature activation status must be checked on the recorder.",
+                        lastError = null
+                    )
+                    if (requestedCodec != null && requestedBitDepth != null &&
+                        b48121LastCodecTrialTarget == (requestedCodec to requestedBitDepth))
+                        _b48178Activation.value = "ProRes RAW"
+                    android.util.Log.i("B48139FamilyActivation", "RAW_ACK7_INFO_ONLY " +
+                        "target=$requestedCodec/$requestedBitDepth raw=${body.toHex()} " +
+                        "autoReboot=false automaticRetry=false")
+                }
+                typedResponse -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec SET returned $replyName (${replyCode ?: -1}); state unverified",
+                        lastError = "Codec SET reply needs further verification; no codec state change can be inferred."
+                    )
+                    appendEvent("B4886 CODEC SET SPECIAL_OR_UNKNOWN code=${replyCode ?: -1} name=$replyName requested=$requestedCodec/$requestedBitDepth raw=${body.toHex()} accepted=false")
+                }
+                messageType == REMOTE_GENERIC_SUCCESS -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "Codec generic ACK only; application acceptance unverified",
+                        lastError = null
+                    )
+                    appendEvent("B4886 CODEC SET GENERIC_ACK_ONLY requested=$requestedCodec/$requestedBitDepth response=0x${messageType.toString(16).uppercase()} accepted=false")
                 }
                 else -> appendEvent(
-                    "TCS19.11.9 CODEC SET response type=0x${messageType.toString(16)} " +
-                        "expected=0x${expectedType.toString(16)} requested=$requestedCodec/$requestedBitDepth body=${body.toHex()}"
+                    "B4886 CODEC SET UNEXPECTED_RESPONSE response=0x${messageType.toString(16).uppercase()} expected=0x${expectedType.toString(16)} requested=$requestedCodec/$requestedBitDepth raw=${body.toHex()} accepted=false"
                 )
+            }
+        }
+
+        // B48.130: response to ONE confirmed post-ACK5 0x013A candidate.
+        // Recorder reboot is known ONLY from typed code1 + disconnect, not
+        // from Android queue success. Ignore any uncorrelated response.
+        if (pending?.purpose?.startsWith("remote-codec-family-reboot-confirm:") == true) {
+            val parts = pending.purpose.split(':')
+            val requested = "${parts.getOrNull(1)}/${parts.getOrNull(2)}"
+            val correlated = (messageType and 0x7FFF) == REMOTE_RECORD_CODEC_PROFILE_GET
+            val ack = if (correlated) protoVarintField(body, 1) else null
+            android.util.Log.i("B48130FamilyReboot", "RX response=0x${messageType.toString(16)} " +
+                "correlated=$correlated code=${ack ?: -1} raw=${body.toHex()} target=$requested " +
+                "packetId=$packetId local=$local")
+            android.util.Log.i("B48136FamilyAttempt", "REBOOT_ACK " +
+                "seq=$b48136FamilyAttemptSeq target=$requested " +
+                "response=0x${messageType.toString(16)} typed=$correlated " +
+                "code=${ack ?: -1} raw=${body.toHex()} packetId=$packetId")
+            when {
+                correlated && ack == 1 -> {
+                    val ackParts = pending.purpose.split(':')
+                    val ackTarget = ackParts.getOrNull(1)?.toIntOrNull()?.let { codecId ->
+                        ackParts.getOrNull(2)?.toIntOrNull()?.let { depth -> codecId to depth }
+                    }
+                    if (ackTarget != null && b48130FamilyAck5Target == ackTarget &&
+                        b48130FamilyRestartSent && b48121LastCodecTrialTarget == ackTarget) {
+                        b48131FamilyAck1Target = ackTarget
+                        _b48135FamilyRebootStage.value = "ACK1_REBOOTING"
+                        android.util.Log.i("B48131FamilyCycle", "ACK1_ARMED target=$ackTarget " +
+                            "sourceFamily=$b48131FamilySourceKey requiresNewGet=true")
+                    }
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "B48.130 FAMILY rebooting ACK1; wait for recorder restart, reconnect, then fresh Codec GET",
+                        lastError = null
+                    )
+                    appendEvent("B48130 FAMILY_REBOOT_ACK1 target=$requested " +
+                        "readbackRequired=true noCodecSuccessInferred=true")
+                }
+                messageType == 0xFFFF || messageType == 0xFFFE || ack == 0 -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "B48.130 FAMILY restart candidate rejected; physical codec unchanged until proven",
+                        lastError = "Post-ACK5 0x013A response code=${ack ?: -1} type=0x${messageType.toString(16)}"
+                    )
+                    _b48135FamilyRebootStage.value = "REBOOT_REJECTED"
+                    appendEvent("B48130 FAMILY_REBOOT_REJECTED target=$requested type=$messageType code=$ack")
+                }
+                else -> {
+                    _tcsRemoteState.value = _tcsRemoteState.value.copy(
+                        lastStatus = "B48.130 FAMILY restart response unverified; refresh physical codec GET",
+                        lastError = null
+                    )
+                    appendEvent("B48130 FAMILY_REBOOT_UNVERIFIED target=$requested type=$messageType code=$ack")
+                }
             }
         }
 
@@ -14097,17 +18415,34 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
                     )
                 }
                 normalizedType == REMOTE_RECORD_CODEC_PROFILE_GET -> {
+                    // B48.86: a two-byte field-1 status response (08 00 / 08 02)
+                    // matches CmdResponse code shape, not a verified codec tuple.
+                    // Preserve a preceding CmdError message. Only 0x8643 is codec truth.
+                    val statusShapedCode = if (body.size == 2 &&
+                        (body[0].toInt() and 0xFF) == 0x08 &&
+                        (body[1].toInt() and 0xFF) in 0..5) {
+                        body[1].toInt() and 0xFF
+                    } else null
+                    if (statusShapedCode != null) {
+                        appendEvent("B4886 CODEC_PROFILE_GET_STATUS_SHAPED code=$statusShapedCode raw=${body.toHex()} noTuple=1 currentPreserved=true")
+                    } else {
                     val actualWireCodec = protoVarintField(body, 1) ?: 0
                     val actualCodec = codecLogicalFromWire(actualWireCodec)
                     val actualBitDepth = protoVarintField(body, 2) ?: 0
                     if (actualCodec != null && actualBitDepth in 0..2) {
-                        _codecHardwareProfile.value = actualCodec to actualBitDepth
+                        // B48.84: 0x813A returned raw=2 while a fresh 0x8643
+                        // RecordPage simultaneously reported raw=3. This getter
+                        // is diagnostic only: never overwrite the authoritative
+                        // current-codec mirror established by RecordPage GET.
+                        appendEvent("B4884 CODEC_PROFILE_DIAGNOSTIC_ONLY raw=$actualWireCodec " +
+                            "logical=$actualCodec/$actualBitDepth current=${_codecHardwareProfile.value} " +
+                            "noCurrentCodecOverwrite=true")
                         val matches = expectedCodec == actualCodec && expectedBitDepth == actualBitDepth
                         _tcsRemoteState.value = _tcsRemoteState.value.copy(
                             lastStatus = if (matches) {
-                                "${codecProfileLabel(actualCodec)} confirmed by recorder"
+                                "CodecProfileGet tuple matched; require fresh RecordPage GET + physical proof"
                             } else {
-                                "Recorder reports ${codecProfileLabel(actualCodec)} after codec request"
+                                "CodecProfileGet differs; verify current codec with fresh RecordPage GET"
                             },
                             lastError = null
                         )
@@ -14124,6 +18459,7 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
                             "TCS19.11.9 CODEC READBACK INVALID actual=$actualCodec/$actualBitDepth " +
                                 "expected=$expectedCodec/$expectedBitDepth source=$source raw=${body.toHex()}"
                         )
+                    }
                     }
                 }
                 else -> appendEvent(
@@ -14496,6 +18832,7 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
     }
 
     private fun resetRemoteStateSnapshot() {
+        _b48196Battery.value = null
         inputProbeTimeout?.let { mainHandler.removeCallbacks(it) }
         inputProbeTimeout = null
         codecReadbackTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -14512,6 +18849,12 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         stateSyncPacketToPage.clear()
         _outputPageRawR19.value = null
         _outputPageRxGenerationR23.value = 0
+        b48170OutputAttempt = null
+        b48170PageAt = 0L
+        b48170PageGeneration = -1
+        b48170AttemptGeneration = -1
+        _b48170OutputBusy.value = false
+        _b48170OutputStatus.value = "Refresh Output page before SET"
         appPollingPacketSequence = 0
         stateSyncGeneration = 0
         remoteBootstrapTotal = 0
@@ -14542,6 +18885,23 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
     ) {
         val label = appPollingPageLabel(commandId)
         val fieldsJson = protoDebugJson(body)
+        // Mac protobuf name map: ApplicationState.battery_remaining is field 8.
+        if (local && commandId == 0x0640 && responseType == 0x8640 && body.isNotEmpty()) {
+            val ownerAddress = gatt?.let { connection ->
+                @Suppress("MissingPermission")
+                val address = connection.device.address
+                address
+            }
+            val percent = protoVarintField(body, 8)?.takeIf { it in 0..100 }
+            _b48196Battery.value = if (ownerAddress != null && percent != null) ownerAddress to percent else null
+            Log.i("AtomRemoteB48196", "BATTERY_RX response=0x8640 field=8 percent=$percent")
+        }
+        // B48.149: lossless proof for complete typed mapping pages only.
+        if (local && body.isNotEmpty() && responseType == (commandId or 0x8000) &&
+            commandId in listOf(REMOTE_APP_POLLING_INPUT_PAGE_GET, REMOTE_APP_POLLING_OUTPUT_PAGE_GET, REMOTE_APP_POLLING_INPUT_OUTPUT_SUMMARY_GET)) {
+            if (commandId == REMOTE_APP_POLLING_INPUT_PAGE_GET) _b48181InputPageRx.value += 1
+            Log.i("B48149Mapping", "PAGE_RX cmd=0x${commandId.toString(16)} response=0x${responseType.toString(16)} raw=${body.toHex()}")
+        }
         // AUDIO R26.03: passive, non-mutating wire evidence on the existing
         // correlated AppPolling page route. No new request or transport rule.
         if (commandId == REMOTE_APP_POLLING_AUDIO_METERS_PAGE_GET) {
@@ -14672,11 +19032,14 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
 
         if (commandId == REMOTE_APP_POLLING_RECORD_PAGE_GET) {
             // RecordPageState: field 3 codec, field 7 codecBitdepth.
-            val codec = protoVarintField(body, 3)
+            val rawCodec = protoVarintField(body, 3)
+            val codec = rawCodec?.let { codecLogicalFromWire(it) }
             val bitDepth = protoVarintField(body, 7) ?: 0
-            if (codec != null && codec > 0) {
+            if (codec != null && bitDepth in 0..2) {
                 _codecHardwareProfile.value = codec to bitDepth
-                appendEvent("TCS19.12.9 RECORD PAGE codec=$codec bitDepth=$bitDepth raw=${body.toHex()}")
+                appendEvent("B4880 RECORD_PAGE codecRaw=$rawCodec logical=$codec bitDepth=$bitDepth raw=${body.toHex()}")
+            } else if (rawCodec != null) {
+                appendEvent("B4880 RECORD_PAGE UNKNOWN_CODEC raw=$rawCodec depth=$bitDepth NO_GUESS")
             }
         }
 
@@ -15141,6 +19504,7 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
     }
 
     private fun stopPacketLinkProcessLoop() {
+        b4810DiscardDateSet("packet_loop_stopped")
         packetLinkProcessEnabled = false
         mainHandler.removeCallbacks(packetLinkProcessTick)
     }
@@ -16919,6 +21283,23 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
                 "MTU_RESULT requested=185 negotiated=$outputR21MtuBytes status=$status " +
                     "owned=$ownsOp result=$outputR21MtuResult")
             if (ownsOp) processNext(g)
+            // B4850 Codec-only continuation: if an initial GET was never sent
+            // because MTU was too small, make one guarded recovery after the
+            // successful ATT callback. Do not touch the existing Audio handler.
+            if (status == BluetoothGatt.GATT_SUCCESS && outputR21MtuBytes >= 67 &&
+                !b4850LateMtuRecoverUsed && b4847SessionKey != null &&
+                !_b4846CodecGetAll.value.running &&
+                _b4846CodecGetAll.value.fieldStatus["currentCodec"] == "NO_TX_MTU_NOT_READY") {
+                b4850LateMtuRecoverUsed = true
+                mainHandler.postDelayed({
+                    if (b4847SessionKey != null && !_b4846CodecGetAll.value.running &&
+                        _b4846CodecGetAll.value.fieldValue["currentCodec"] == null &&
+                        outputR21MtuBytes >= 67) {
+                        appendEvent("B4850 ONE_SHOT_LATE_MTU_RECOVERY codecGet=true mtu=$outputR21MtuBytes")
+                        b4846StartCodecGetAll()
+                    }
+                }, 180L)
+            }
             // Audio-only continuation of the user-requested read. An E0 or
             // successful MTU callback does not itself prove Audio readback.
             if (r26AudioGetWaitingForMtu && ownsOp) {
@@ -17275,6 +21656,11 @@ private fun b0123TryEmbedOneShot(desired: Int): Boolean {
         private const val REMOTE_MONITOR_LUT_SLOT_SET = 0x02BE
         private const val REMOTE_MONITOR_LUT_SLOT_GET = 0x02BF
         private const val REMOTE_MONITOR_LUT_SLOT_RESPONSE = 0x02BD
+        // B48.37 offline Mac matrix: static Overlay candidate only; GET is
+        // whitelisted separately, SET requires fresh GET and explicit pilot action.
+        private const val B4837_MONITOR_OVERLAY_ENABLE_SET_CANDIDATE = 0x02C2
+        private const val B4837_MONITOR_OVERLAY_ENABLE_GET_CANDIDATE = 0x02C3
+        private const val B4837_MONITOR_OVERLAY_ENABLED_RESPONSE_CANDIDATE = 0x02BF
         private const val REMOTE_MONITOR_LUT_PREVIEW_ENABLE_SET = 0x02C0
         private const val REMOTE_MONITOR_LUT_PREVIEW_ENABLE_GET = 0x02C1
         private const val REMOTE_MONITOR_LUT_PREVIEW_ENABLE_RESPONSE = 0x02BE

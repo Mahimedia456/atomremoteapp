@@ -77,7 +77,8 @@ object InputOfficialEnumNames {
         "Fujifilm RAW",
         "Sigma RAW",
         "Olympus RAW",
-        "OM Digital RAW"
+        "OM Digital RAW",
+        "ARRI Wide Gamut 4"
     )
 
     // Exact generated HDRGamma enum order in the official binary.
@@ -131,7 +132,7 @@ object InputOfficialEnumNames {
     fun hdmiStandard(value: Int?): String? = lookup(hdmiStandards, value)
     fun triggerSource(value: Int?): String? = lookup(triggerSources, value)
     fun camera(value: Int?): String? = lookup(cameras, value)
-    fun gamma(value: Int?): String? = lookup(gammas, value)
+    fun gamma(value: Int?): String? = if (value == 42) "F-Log2" else lookup(gammas, value)
     fun gamut(value: Int?): String? = lookup(gamuts, value)
     fun activeSdiSource(value: Int?): String? = lookup(activeSdiSources, value)
     fun range(value: Int?): String? = lookup(ranges, value)
@@ -150,13 +151,17 @@ object InputOfficialEnumNames {
     }
 
     fun cameraList(values: List<Int>): String? = listNames(cameras, values)
-    fun gammaList(values: List<Int>): String? = listNames(gammas, values)
+    fun gammaList(values: List<Int>): String? = values.distinct().mapNotNull { gamma(it) }.takeIf { it.isNotEmpty() }?.joinToString(", ")
     fun gamutList(values: List<Int>): String? = listNames(gamuts, values)
     fun hdmiStandardList(values: List<Int>): String? = listNames(hdmiStandards, values)
 
     private fun lookup(names: List<String>, value: Int?): String? {
-        if (value == null || value !in names.indices) return null
-        return names[value]
+        // Recorder scalar enums for HDMI/Camera/Gamma/Gamut/Source are 1-based.
+        // Physical B48.139 evidence: HDMI=2 (2.0), Camera=6 (JVC),
+        // Gamma=10 (J-Log1), Gamut=11 (LS300). This lookup affects GET text
+        // only; boolean enabled(0/1) and all existing SET serializers untouched.
+        if (value == null || value !in 1..names.size) return null
+        return names[value - 1]
     }
 
     private fun listNames(names: List<String>, values: List<Int>): String? {
@@ -172,6 +177,39 @@ object InputOfficialEnumNames {
 object InputProtoReader {
     fun fieldVarint(body: ByteArray, targetField: Int): Int? =
         fields(body)[targetField]?.firstOrNull()
+
+    // Strict scalar-only reader for current settings. A length-delimited
+    // field may be packed enums, bytes or a nested message; never guess which.
+    fun scalarFieldVarint(body: ByteArray, targetField: Int): Int? {
+        var i = 0
+        var result: Int? = null
+        var found = false
+        while (i < body.size) {
+            val key = readVarint(body, i) ?: return null
+            i = key.second
+            val field = key.first ushr 3
+            val wire = key.first and 7
+            if (field == 0) return null
+            if (field == targetField && (wire != 0 || found)) return null
+            when (wire) {
+                0 -> {
+                    val value = readVarint(body, i) ?: return null
+                    i = value.second
+                    if (field == targetField) { result = value.first; found = true }
+                }
+                2 -> {
+                    val len = readVarint(body, i) ?: return null
+                    i = len.second
+                    if (len.first < 0 || len.first > body.size - i) return null
+                    i += len.first
+                }
+                1 -> { if (body.size - i < 8) return null; i += 8 }
+                5 -> { if (body.size - i < 4) return null; i += 4 }
+                else -> return null
+            }
+        }
+        return result
+    }
 
     fun fieldVarints(body: ByteArray, targetField: Int): List<Int> =
         fields(body)[targetField].orEmpty()

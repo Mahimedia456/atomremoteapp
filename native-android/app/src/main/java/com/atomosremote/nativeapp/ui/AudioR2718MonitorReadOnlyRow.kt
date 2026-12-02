@@ -65,7 +65,7 @@ internal fun AudioR2718MonitorReadOnlyRow(
         }
     }
     if (details) {
-        ModalBottomSheet(onDismissRequest = { details = false },
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { details = false },
             containerColor = Color(0xFF10272B)) {
             Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {

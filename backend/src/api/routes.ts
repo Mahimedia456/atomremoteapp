@@ -36,6 +36,89 @@ async function run(res: any, deviceId: string, action: string, payload?: unknown
   }
 }
 
+
+// B48188C: local explicit hardware pilot, no automatic retry.
+api.post("/devices/:deviceId/power/probe/cooling",
+  async (req, res) => {
+
+    const address = req.socket.remoteAddress;
+
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"]
+        .includes(address || "") || req.get("origin")) {
+      return res.status(403).json({
+        ok: false,
+        error: "Local CLI requests only"
+      });
+    }
+
+    if (req.body?.confirm !== "B48188C_MANUAL_PROBE") {
+      return res.status(400).json({
+        ok: false,
+        error: "Explicit pilot confirmation required"
+      });
+    }
+
+    try {
+      const result = await dispatchAction(
+        req.params.deviceId,
+        "power.cooling.probe",
+        { confirm: "B48188C_MANUAL_PROBE" }
+      );
+
+      return res.status(result.ok ? 202 : 409).json({
+        ok: result.ok,
+        candidateCommandId: "0x04C9",
+        wireMappingVerified: false,
+        hardwareVerified: false,
+        result
+      });
+
+    } catch (error) {
+      return res.status(503).json({
+        ok: false,
+        error: String(error)
+      });
+    }
+  }
+);
+
+
+// B48190: local explicit one-shot SET pilot.
+api.post("/devices/:deviceId/power/probe/cooling-medium",
+  async (req, res) => {
+
+    const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"]
+        .includes(req.socket.remoteAddress || "");
+
+    if (!local || req.get("origin")) {
+      return res.status(403).json({
+        ok: false, error: "Local CLI only"
+      });
+    }
+
+    if (req.body?.confirm !== "B48190_IDLE_AUTO_TO_MEDIUM") {
+      return res.status(400).json({
+        ok: false, error: "Manual confirmation required"
+      });
+    }
+
+    try {
+      const result = await dispatchAction(
+        req.params.deviceId,
+        "power.cooling.medium.pilot",
+        {confirm: "B48190_IDLE_AUTO_TO_MEDIUM"}
+      );
+
+      return res.status(result.ok ? 200 : 409).json(result);
+
+    } catch (error) {
+      return res.status(503).json({
+        ok: false, error: String(error)
+      });
+    }
+  }
+);
+
 api.get("/devices/:deviceId/input", (req,res)=>run(res,req.params.deviceId,"input.page.get"));
 api.get("/devices/:deviceId/input/hdr", (req,res)=>run(res,req.params.deviceId,"input.hdr.get"));
 api.get("/devices/:deviceId/input/summary", (req,res)=>run(res,req.params.deviceId,"input.summary.get"));

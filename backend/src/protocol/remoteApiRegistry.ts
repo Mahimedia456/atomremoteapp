@@ -11,7 +11,34 @@ export type RemoteApiCommand = {
   description: string;
 };
 
+// B48188C: experimental manually triggered candidate.
+
+// B48190
 export const REMOTE_API = {
+  "power.cooling.medium.pilot": {
+    action: "power.cooling.medium.pilot",
+    commandId: 0x04CA,
+    commandHex: "0x04CA",
+    local: true,
+    kind: "set",
+    safeForPhase09: true,
+    transport: "existingGattMethod",
+    hardwareStatus: "EVIDENCE_ONLY",
+    description: "One-shot experimental Cooling Medium SET"
+  },
+
+  "power.cooling.probe": {
+    action: "power.cooling.probe",
+    commandId: 0x04C9,
+    commandHex: "0x04C9",
+    local: true,
+    kind: "get",
+    safeForPhase09: true,
+    transport: "existingGattMethod",
+    hardwareStatus: "EVIDENCE_ONLY",
+    description: "B48188C experimental candidate; wire mapping unverified"
+  },
+
   "input.source.get": { action:"input.source.get", commandId:0x0064, commandHex:"0x0064", responseHex:"0x0064", local:false, kind:"get", safeForPhase09:true, transport:"collector", hardwareStatus:"PROVEN_READ", description:"Recorder-backed Input.SourceGet; semantic value uses official InputSource enum names" },
   "input.hdrState.get": { action:"input.hdrState.get", commandId:0x0071, commandHex:"0x0071", responseHex:"0x006D", local:false, kind:"get", safeForPhase09:true, transport:"collector", hardwareStatus:"PROVEN_READ", description:"Recorder-backed Input HDR state getter; InputHDRLogStateMsg field1=hdrEnabled field2=hdrChangeable; AG2 response 0x006D" },
   "input.deviceName.get": { action:"input.deviceName.get", commandId:0x0070, commandHex:"0x0070", responseHex:"0x006C", local:false, kind:"get", safeForPhase09:true, transport:"collector", hardwareStatus:"PROVEN_READ", description:"Recorder-backed Input.DeviceNameGet; AG2 response message type 0x006C" },

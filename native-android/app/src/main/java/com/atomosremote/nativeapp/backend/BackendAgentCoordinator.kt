@@ -58,6 +58,48 @@ class BackendAgentCoordinator(
 
     private suspend fun executeCommand(command: BackendAgentCommand) {
             when (command.action) {
+
+
+                "power.cooling.medium.pilot" ->
+                    runB48190CoolingPilot(command)
+                "power.cooling.probe" -> {
+                    if (
+                        BackendRuntimeConfig.MODE != BackendMode.LOCAL ||
+                        command.commandId != 0x04C9 ||
+                        command.payload?.optString("confirm") !=
+                            "B48188C_MANUAL_PROBE"
+                    ) {
+                        sendFail(command, "Power pilot blocked")
+                    } else {
+                        val queued =
+                            gattClient.b12RequestMappedSettingsGetOnce(
+                                command.commandId
+                            )
+
+                        Log.i(
+                            "AtomRemoteBackend",
+                            "B48188C candidate=0x04C9 queued=$queued"
+                        )
+
+                        transport.sendResult(
+                            BackendAgentResult(
+                                command.requestId,
+                                deviceId,
+                                command.action,
+                                queued,
+                                data = JSONObject()
+                                    .put("queued", queued)
+                                    .put("wireMappingVerified", false)
+                                    .put("hardwareVerified", false),
+                                remoteResponse = if (queued)
+                                    "candidate-queued-await-log-evidence"
+                                else null,
+                                error = if (queued) null else
+                                    "Existing Settings transport blocked"
+                            )
+                        )
+                    }
+                }
                 "media.filebrowser.evidence.snapshot" -> runFileBrowserEvidenceSnapshot(command)
                 "input.page.get","input.hdr.get","input.summary.get" -> runInputCollector(command)
                 "input.source.get" -> runInputField(command, "source", "0x0064")
@@ -112,6 +154,152 @@ class BackendAgentCoordinator(
             BackendAgentResult(
                 command.requestId, deviceId, command.action, true,
                 data = data, remoteResponse = "cached-filebrowser-state-no-recorder-tx"
+            )
+        )
+    }
+
+
+    // B48190: strict fresh event window.
+    private fun b48190Delta(
+        before: List<String>,
+        after: List<String>
+    ): List<String> {
+        if (before.isEmpty()) return emptyList()
+
+        for (n in minOf(before.size, after.size) downTo 1) {
+            if (before.takeLast(n) == after.take(n))
+                return after.drop(n)
+        }
+
+        return emptyList()
+    }
+
+    private suspend fun b48190CoolingRead(): Int? {
+        val before = gattClient.events.value.toList()
+
+        if (before.isEmpty()) return null
+
+        if (!gattClient.b12RequestMappedSettingsGetOnce(0x04C9))
+            return null
+
+        val pattern = Regex(
+            """REMOTE PAYLOAD local=true packetId=\d+ payloadLen=2 messageType=33990 data=080([012])\b"""
+        )
+
+        repeat(40) {
+            delay(100)
+
+            val fresh =
+                b48190Delta(before, gattClient.events.value)
+
+            val delivered = fresh.any {
+                it.contains(
+                    "TRANSPORT DELIVERED label=B12.B48188CCoolingGetCandidate"
+                )
+            }
+
+            val values = fresh.mapNotNull {
+                pattern.find(it)?.groupValues?.get(1)?.toIntOrNull()
+            }
+
+            if (delivered && values.size == 1)
+                return values.single()
+        }
+
+        return null
+    }
+
+    private suspend fun runB48190CoolingPilot(
+        c: BackendAgentCommand
+    ) {
+        if (
+            BackendRuntimeConfig.MODE != BackendMode.LOCAL ||
+            c.commandId != 0x04CA ||
+            c.payload?.optString("confirm") !=
+                "B48190_IDLE_AUTO_TO_MEDIUM"
+        ) {
+            sendFail(c, "Cooling SET pilot blocked")
+            return
+        }
+
+        val before = b48190CoolingRead()
+
+        Log.i(
+            "AtomRemoteB48190",
+            "COOLING_PRE_GET value=$before"
+        )
+
+        if (before != 0) {
+            sendFail(c, "Fresh Auto baseline required; NO SET")
+            return
+        }
+
+        // B481901: Wait for existing idle protections.
+        // Never retry an attempted SET.
+        val admissionStart =
+            android.os.SystemClock.elapsedRealtime()
+
+        while (!gattClient.b481901CoolingReady()) {
+            if (
+                android.os.SystemClock.elapsedRealtime() -
+                    admissionStart >= 5000L
+            ) {
+                Log.i(
+                    "AtomRemoteB48190",
+                    "COOLING_IDLE_TIMEOUT NO_TX=true"
+                )
+
+                sendFail(c, "Transport idle timeout; NO SET")
+                return
+            }
+
+            delay(5L)
+        }
+
+        Log.i(
+            "AtomRemoteB48190",
+            "COOLING_IDLE_ADMITTED"
+        )
+
+        val queued = gattClient.b48190CoolingMediumSetOnce()
+
+        if (!queued) {
+            sendFail(c, "SET not accepted; no automatic retry")
+            return
+        }
+
+        delay(1500)
+
+        val actual = b48190CoolingRead()
+
+        val matched = actual == 2
+
+        Log.i(
+            "AtomRemoteB48190",
+            "COOLING_POST_GET target=2 actual=$actual matched=$matched"
+        )
+
+        transport.sendResult(
+            BackendAgentResult(
+                c.requestId,
+                deviceId,
+                c.action,
+                matched,
+                data = JSONObject()
+                    .put("before", before)
+                    .put("target", 2)
+                    .put("actual", actual ?: JSONObject.NULL)
+                    .put("setQueued", true)
+                    .put("readbackMatched", matched)
+                    .put("ackVerified", false),
+                rawPayloadHex = actual?.let { "080$it" },
+                responseId = if (actual != null) "0x84C6" else null,
+                remoteResponse = if (matched)
+                    "target-matched-fresh-readback"
+                else
+                    "set-unconfirmed",
+                error = if (matched) null else
+                    "Post SET GET missing or mismatch"
             )
         )
     }

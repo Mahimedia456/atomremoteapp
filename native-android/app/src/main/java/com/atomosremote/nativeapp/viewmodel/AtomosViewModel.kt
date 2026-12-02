@@ -3720,6 +3720,16 @@ class AtomosViewModel(app: Application) : AndroidViewModel(app) {
         Log.d("AtomRemoteSession", "TCS20.03.6.10 UI EXT INPUT REFRESH queued=$queued")
     }
 
+    // B48.146: explicit user-only optional diagnostics, not part of the fast scan.
+    fun refreshInputMappingDiagnostics(): Boolean {
+        if (gatt.inputCodecCollector.value.running || gatt.inputExtendedSnapshot.value.running ||
+            gatt.inputSetterState.value.busy) return false
+        if (!remoteFeatureReady("Input mapping diagnostics")) return false
+        val queued = gatt.refreshExtendedInputDiagnostics()
+        Log.d("AtomRemoteSession", "B48146 INPUT OPTIONAL DIAGNOSTICS queued=$queued")
+        return queued
+    }
+
     fun setInputSource(value: Int, label: String) {
         if (!remoteFeatureReady("Input Source")) return
         val queued = gatt.setOfficialInputSource(value)

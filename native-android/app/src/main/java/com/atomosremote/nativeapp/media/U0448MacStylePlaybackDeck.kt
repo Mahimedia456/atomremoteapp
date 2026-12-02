@@ -30,7 +30,7 @@ fun U0448MacStylePlaybackDeck(
     onPlay: () -> Unit,
     onPause: () -> Unit
 ) {
-    val cyan = Color(0xFF19E7D3)
+    val cyan = Color(0xFF49D5E1)
     val muted = Color(0xFF91A6A8)
     val amber = Color(0xFFFFCB91)
     val verifiedNames = mediaFileList.recorderValidated && mediaFileList.entries.isNotEmpty()
@@ -104,7 +104,7 @@ fun U0448MacStylePlaybackDeck(
     }
 
     if (browserSheetOpen) {
-        ModalBottomSheet(
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(
             onDismissRequest = { browserSheetOpen = false },
             containerColor = Color(0xFF101719),
             contentColor = Color.White,

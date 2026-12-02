@@ -38,7 +38,7 @@ fun U0455MacStylePlaybackDeck(
     onFilePlay: (Int) -> Boolean,
     onPageRequest: (Int) -> Boolean
 ) {
-    val cyan = Color(0xFF15D7C4)
+    val cyan = Color(0xFF49D5E1)
     val muted = Color(0xFFA5B4B9)
     val amber = Color(0xFFFFC98D)
     val bodyColor = Color(0xFF0B171A)
@@ -274,7 +274,7 @@ fun U0455MacStylePlaybackDeck(
     }
 
     if (sheetOpen) {
-        ModalBottomSheet(onDismissRequest = { sheetOpen = false },
+        com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(onDismissRequest = { sheetOpen = false },
             containerColor = Color(0xFF111C1E), contentColor = Color.White,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp),

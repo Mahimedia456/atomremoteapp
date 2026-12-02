@@ -18,52 +18,98 @@ import com.atomosremote.nativeapp.multi.Mdp1Recorder
 import com.atomosremote.nativeapp.multi.MultiHeaderPhase1Manager
 import java.util.Locale
 
-private val mdMint = Color(0xFF19E7D3)
+private val mdMint = Color(0xFF49D5E1)
 private val mdBg = Color(0xFF091316)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MultiHeaderPhase1Sheet(manager: MultiHeaderPhase1Manager, onDismiss: () -> Unit) {
-    val ui by manager.ui.collectAsState()
-    // Consent to each 9-digit code must be per recorder, not shared between BLE sessions.
-    var acceptedCodeFor by remember { mutableStateOf<String?>(null) }
-    ModalBottomSheet(
+    com.atomosremote.nativeapp.ui.theme.UnifiedRecorderSheet(
         onDismissRequest = { manager.stopScan(); onDismiss() },
         containerColor = mdBg,
         contentColor = Color.White,
         dragHandle = { BottomSheetDefaults.DragHandle(color = mdMint) }
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Text("CONNECTED RECORDERS", color = mdMint, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(3.dp))
-            Text("Up to 5 ATOMOS recorders • Official TCS pairing • Independent PacketLink",
-                color = Color.LightGray, fontSize = 11.sp)
-            val selectedCount = ui.selected.size
-            val readyCount = ui.selected.count { id ->
-                (ui.primaryAddress == id && ui.primaryReady) ||
-                    ui.secondaries.any { it.address == id && it.ready }
-            }
-            Text("SELECTED $selectedCount  •  READY $readyCount  •  Shared REC/STOP/PLAY/PAUSE",
-                color = mdMint, fontSize = 11.sp, modifier = Modifier.padding(top = 9.dp))
-            Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { manager.selectPrimaryOnly() }, modifier = Modifier.weight(1f)) { Text("PRIMARY") }
-                OutlinedButton(onClick = { manager.selectAll() }, modifier = Modifier.weight(1f)) { Text("SELECT ALL") }
-                Button(onClick = { manager.scan() }, enabled = !ui.scanning, modifier = Modifier.weight(1f)) {
-                    Text(if (ui.scanning) "SCANNING" else "SCAN")
+        MultiHeaderPhase1Content(manager = manager, embedded = false,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            header = { Text("Recorders", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold) })
+    }
+}
+
+@Composable
+internal fun MultiHeaderPhase1Content(
+    manager: MultiHeaderPhase1Manager,
+    embedded: Boolean,
+    modifier: Modifier = Modifier,
+    header: @Composable () -> Unit = {}
+) {
+    val ui by manager.ui.collectAsState()
+    // Existing consent remains per recorder and is cleared with this presentation.
+    var acceptedCodeFor by remember { mutableStateOf<String?>(null) }
+    var discover by remember { mutableStateOf(false) }
+    if (embedded) {
+        DisposableEffect(manager) { onDispose { manager.stopScan() } }
+    }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(false to "Recorders", true to "Discover").forEach { (target, label) ->
+                val active = discover == target
+                Surface(modifier = Modifier.weight(1f).height(38.dp).clickable { discover = target },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (active) Color(0xFF0A2B30) else Color(0xFF081115),
+                    border = BorderStroke(if (active) 1.5.dp else 1.dp,
+                        if (active) mdMint else Color(0xFF1F343A))) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(label.uppercase(Locale.ROOT), color = if (active) Color.White else Color(0xFF91A2A6),
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
-            Text(ui.message, fontSize = 10.sp, color = Color.LightGray,
-                modifier = Modifier.padding(vertical = 8.dp))
+        }
+        header()
+        val selectedCount = ui.selected.size
+        val readyCount = ui.selected.count { id ->
+            (ui.primaryAddress == id && ui.primaryReady) ||
+                ui.secondaries.any { it.address == id && it.ready }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Selected" to selectedCount.toString(), "Ready" to readyCount.toString(),
+                "Capacity" to MultiHeaderPhase1Manager.MAX_TOTAL.toString()).forEach { (label, value) ->
+                Surface(modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF071216), border = BorderStroke(1.dp, Color(0xFF254048))) {
+                    Column(Modifier.padding(10.dp)) {
+                        Text(label, color = Color(0xFF91A2A6), fontSize = 10.sp)
+                        Text(value, color = mdMint, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (!discover) {
+                OutlinedButton(onClick = { manager.selectPrimaryOnly() }, modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = mdMint)) { Text("Primary", fontSize = 11.sp) }
+                OutlinedButton(onClick = { manager.selectAll() }, modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = mdMint)) { Text("Select all", fontSize = 11.sp) }
+            }
+            Button(onClick = { discover = true; manager.scan() }, enabled = !ui.scanning,
+                modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = mdMint, contentColor = mdBg)) {
+                Text(if (ui.scanning) "Scanning" else "Scan", fontSize = 11.sp)
+            }
+        }
+        if (ui.message.isNotBlank() && ui.message != "Select READY recorders for the shared Record / Stop / Play / Pause buttons.") {
+            Text(ui.message, fontSize = 10.sp, color = Color(0xFF91A2A6))
+        }
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp),
+                modifier = if (embedded) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().heightIn(max = 340.dp),
                 contentPadding = PaddingValues(bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (!discover) {
                 ui.primaryAddress?.let { primary ->
                     item(key = "primary") {
                         Mdp1Card(
-                            title = ui.primaryName, secondary = "PRIMARY • existing GATT (never reopened)",
-                            status = if (ui.primaryReady) "REMOTE READY" else "CONNECTED / SYNCING",
+                            title = ui.primaryName, secondary = "Primary",
+                            status = if (ui.primaryReady) "Ready" else "Connecting",
                             selected = primary in ui.selected,
                             selectedEnabled = true,
                             ready = ui.primaryReady,
@@ -79,7 +125,7 @@ internal fun MultiHeaderPhase1Sheet(manager: MultiHeaderPhase1Manager, onDismiss
                     val session = ui.secondaries.firstOrNull { it.address == id }
                     Mdp1Card(
                         title = saved.name,
-                        secondary = "SAVED • ${saved.address}",
+                        secondary = "Saved | ${saved.address}",
                         status = session?.status ?: "Saved / disconnected",
                         selected = id in ui.selected,
                         selectedEnabled = true,
@@ -87,14 +133,14 @@ internal fun MultiHeaderPhase1Sheet(manager: MultiHeaderPhase1Manager, onDismiss
                         onToggle = { manager.toggle(id) }
                     ) {
                         if (session == null) {
-                            TextButton(onClick = { manager.connectSaved(saved) }) { Text("CONNECT TRUSTED") }
+                            TextButton(onClick = { manager.connectSaved(saved) }) { Text("Connect") }
                         } else {
                             if (!session.ready && !session.canAccept &&
                                 (session.status.contains("disconnected", ignoreCase = true) ||
                                  session.status.contains("error", ignoreCase = true) ||
                                  session.status.startsWith("BLE: idle"))) {
                                 TextButton(onClick = { manager.reconnectSaved(id) }) {
-                                    Text("RECONNECT TRUSTED", color = mdMint)
+                                    Text("Reconnect", color = mdMint)
                                 }
                             }
                             PairingButtons(manager, session, acceptedCodeFor,
@@ -102,12 +148,13 @@ internal fun MultiHeaderPhase1Sheet(manager: MultiHeaderPhase1Manager, onDismiss
                         }
                     }
                 }
+                }
                 val known = (ui.saved.map { it.address.uppercase(Locale.ROOT) } +
                     listOfNotNull(ui.primaryAddress)).toSet()
                 val newDevices = ui.discovered.filterNot { it.address.uppercase(Locale.ROOT) in known }
-                if (newDevices.isNotEmpty()) {
+                if (discover && newDevices.isNotEmpty()) {
                     item(key = "found") {
-                        Text("NEW BLE RECORDERS (${newDevices.size})", fontSize = 11.sp,
+                        Text("Nearby (${newDevices.size})", fontSize = 11.sp,
                             color = mdMint, fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 6.dp))
                     }
@@ -116,14 +163,14 @@ internal fun MultiHeaderPhase1Sheet(manager: MultiHeaderPhase1Manager, onDismiss
                         val session = ui.secondaries.firstOrNull { it.address == id }
                         Mdp1Card(
                             title = device.name ?: "ATOMOS recorder",
-                            secondary = "DISCOVERED • ${device.address}",
+                            secondary = device.address,
                             status = session?.status ?: "Not paired",
                             selected = false, selectedEnabled = false,
                             ready = session?.ready == true,
                             onToggle = {}
                         ) {
                             if (session == null) {
-                                TextButton(onClick = { manager.pairDiscovered(device) }) { Text("PAIR (OFFICIAL TCS)") }
+                                TextButton(onClick = { manager.pairDiscovered(device) }) { Text("Pair") }
                             } else {
                                 PairingButtons(manager, session, acceptedCodeFor,
                                     onConfirmCode = { acceptedCodeFor = it },
@@ -132,16 +179,18 @@ internal fun MultiHeaderPhase1Sheet(manager: MultiHeaderPhase1Manager, onDismiss
                         }
                     }
                 }
-                if (ui.saved.isEmpty() && ui.discovered.isEmpty()) {
-                    item { Text("Scan nearby recorders. Pair each one before selecting it.", color = Color.LightGray) }
+                if (discover && newDevices.isEmpty()) {
+                    item { Text(if (ui.scanning) "Searching for recorders..." else "No nearby recorders. Tap Scan.", color = Color(0xFF91A2A6)) }
                 }
-                item {
-                    Text("Remote transport and supported Remote tool SET actions target selected READY recorders. Other tabs and NDI are not rerouted. Per-device GET proof is required before trusting mixed-device tool states.",
-                        fontSize = 10.sp, color = Color(0xFF8AA6A8))
+                if (!discover && ui.primaryAddress == null && ui.saved.isEmpty()) {
+                    item { Text("No saved recorders", color = Color(0xFF91A2A6)) }
+                }
+                if (!discover) item {
+                    Text("Selected recorders: shared Remote controls only. Other tabs and NDI use the primary.",
+                        fontSize = 10.sp, color = Color(0xFF91A2A6))
                 }
             }
         }
-    }
 }
 
 @Composable
@@ -156,13 +205,14 @@ private fun Mdp1Card(
     actions: @Composable () -> Unit = {}
 ) {
     Surface(
-        color = Color(0xFF102023),
+        color = Color(0xFF071216),
         shape = RoundedCornerShape(13.dp),
-        border = BorderStroke(1.dp, if (ready) mdMint else Color(0xFF33464A))
+        border = BorderStroke(1.dp, if (ready) mdMint else Color(0xFF254048))
     ) {
         Column(Modifier.fillMaxWidth().padding(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = selected, onCheckedChange = { onToggle() }, enabled = selectedEnabled)
+                Checkbox(checked = selected, onCheckedChange = { onToggle() }, enabled = selectedEnabled,
+                    colors = CheckboxDefaults.colors(checkedColor = mdMint, checkmarkColor = mdBg))
                 Column(Modifier.weight(1f)) {
                     Text(title, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Text(secondary, fontSize = 9.sp, color = Color.LightGray)
@@ -197,8 +247,8 @@ private fun PairingButtons(
         Button(
             onClick = { manager.acceptPair(session.address); onConfirmCode(null) },
             enabled = session.canAccept && acceptedCodeFor == session.address
-        ) { Text("ACCEPT PAIRING") }
+        ) { Text("Accept pairing") }
     }
     if (session.error != null) Text(session.error, color = Color(0xFFFF7777), fontSize = 10.sp)
-    TextButton(onClick = onDisconnect) { Text("DISCONNECT SECONDARY") }
+    TextButton(onClick = onDisconnect) { Text("Disconnect") }
 }

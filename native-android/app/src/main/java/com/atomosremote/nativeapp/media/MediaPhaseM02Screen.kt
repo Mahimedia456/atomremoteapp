@@ -25,7 +25,7 @@ fun MediaPhaseM02Screen(initialPage: String = "drives") {
     var page by rememberSaveable(initialPage) { mutableStateOf(initialPage) }
     // No hardware adapter has been activated: unknown is the only honest initial state.
     val readback = remember { MediaM05M07Snapshot() }
-    val cyan = Color(0xFF42C7DD)
+    val cyan = Color(0xFF49D5E1)
 
     MediaM57Section("Media", "M05-M07: drive information, browser metadata, naming and recovery readbacks") {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

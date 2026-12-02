@@ -34,7 +34,7 @@ internal fun AudioR2714GainReadOnlyPanel(
     val busy = record?.state in setOf(
         "PENDING_TRANSPORT", "BUFFER_ACCEPTED", "ATT_WRITE_CONFIRMED", "TRANSPORT_DELIVERED"
     )
-    val cyan = Color(0xFF51DBE7)
+    val cyan = Color(0xFF49D5E1)
     Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
         color = Color(0xFF0B292D), border = BorderStroke(1.dp, Color(0xFF396269))) {
         Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
